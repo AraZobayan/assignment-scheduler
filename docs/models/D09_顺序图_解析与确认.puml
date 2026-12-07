@@ -1,0 +1,53 @@
+@startuml D09_顺序图_解析与确认
+' UC-03 作业说明解析与确认 —— 设计级顺序图（含组件与端口）
+skinparam dpi 160
+skinparam defaultFontName "Microsoft YaHei"
+skinparam shadowing false
+skinparam sequenceMessageAlign left
+skinparam ArrowColor #2F5597
+skinparam ParticipantBackgroundColor #DCE6F5
+skinparam ParticipantBorderColor #2F5597
+skinparam NoteBackgroundColor #FFF7E0
+skinparam NoteBorderColor #C9A227
+autonumber
+
+actor "学生" as U
+participant "导入确认视图\n(Web SPA)" as UI
+participant "解析入口\n(API 控制器)" as API
+participant "编排器\nOrchestrator" as ORC
+participant "AI 网关\n(schema/重试/预算)" as GW
+participant "大模型服务" as LLM
+participant "作业应用服务" as APP
+database "解析会话库" as SESS
+database "作业库" as DB
+database "工时校准表" as CAL
+
+U -> UI : 粘贴作业说明 / 转发教师邮件
+UI -> API : POST /api/imports {source, text}
+API -> ORC : parse(text)
+ORC -> ORC : 脱敏（姓名/学号/邮箱替换）
+ORC -> GW : parse_brief(text, schema, budget)
+GW -> LLM : chat.completions(提示词 + 正文)
+LLM --> GW : JSON {字段, 置信度, 依据片段}
+GW -> GW : Schema 校验（失败重试 1 次，仍失败则降级）
+GW --> ORC : ParseResult
+alt 解析失败或字段缺失
+  ORC --> API : 部分字段 + 缺失标记
+  API --> UI : 表单留空并提示手动填写
+end
+ORC -> SESS : 保存解析会话（草稿态，7 天过期）
+ORC --> API : sessionId + 字段 + 置信度
+API --> UI : 确认表单（低置信度高亮）
+U -> UI : 核对/修改字段并点击「确认入库」
+UI -> API : POST /api/imports/{id}/confirm {fields}
+API -> APP : confirmImport(sessionId, corrections)
+APP -> DB : 事务：写 Assignment + ParsedField(来源=解析/人工)
+APP -> CAL : 记录修正（供后续工时估算校准）
+APP --> API : assignmentId
+API --> UI : 201 Created
+
+note over U, DB
+  ※ 人工交接点①：字段入库前必须由学生确认；
+  未确认的会话不参与排期、不产生提醒，也不写任何外部系统
+end note
+@enduml

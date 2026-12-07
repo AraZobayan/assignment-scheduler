@@ -1,0 +1,59 @@
+@startuml D12_顺序图_提醒调度与投递
+' UC-07 / UC-08 提醒持久化、恢复扫描、投递与降级
+skinparam dpi 160
+skinparam defaultFontName "Microsoft YaHei"
+skinparam shadowing false
+skinparam sequenceMessageAlign left
+skinparam ArrowColor #2F5597
+skinparam ParticipantBackgroundColor #DCE6F5
+skinparam ParticipantBorderColor #2F5597
+skinparam NoteBackgroundColor #FFF7E0
+skinparam NoteBorderColor #C9A227
+autonumber
+
+participant "调度器\nScheduler（每分钟）" as CRON
+participant "提醒应用服务" as APP
+participant "提醒规则引擎" as RULE
+participant "Outbox" as OB
+participant "工作进程" as WK
+participant "通知适配器" as PUSH
+participant "通知通道" as SVC
+actor "学生" as U
+database "提醒库 / 进度库" as DB
+
+CRON -> APP : tick(now)，包括进程重启后的恢复扫描
+APP -> DB : 查询生效计划、规则与待处理提醒
+APP -> RULE : computeTrigger(plan, rule, now)
+RULE --> APP : 提前量叠加与免打扰顺延
+APP -> DB : 事务：Reminder(PENDING) + Outbox；唯一键防止重复生成
+OB -> WK : 至少一次转发并消费；按 event_id 去重
+WK -> PUSH : send(reminder, channel=webpush)
+PUSH -> SVC : Web Push（VAPID 订阅端点）
+SVC --> PUSH : 通道接受／明确失败／410 订阅失效
+
+alt 通道接受
+  WK -> DB : 置 DELIVERED（记录通道与时间）
+else 明确失败或订阅失效
+  WK -> DB : 记录失败原因并按策略重试
+  alt 重试后仍失败
+    WK -> PUSH : 降级：邮件；应用内角标同步可见
+    PUSH -> SVC : SMTP / 站内消息
+    alt 降级通道接受
+      WK -> DB : 置 FALLBACK_DELIVERED（记录降级通道）
+    else 全部通道失败
+      WK -> DB : 置 FAILED 并保留可见错误
+    end
+  end
+end
+
+U -> APP : 打开提醒（记录 ACKED）或静音（MUTED）
+U -> APP : 记录任务进度
+APP -> DB : 写 ProgressLog 并更新 Task 剩余工时
+APP -> RULE : 评估风险与剩余时段缺口
+RULE --> APP : 必要时生成 RiskAlert + 重排建议
+
+note over CRON, DB
+  可承诺范围：到期提醒持久化生成、重启后恢复、通道结果真实可见；
+  至少一次投递不等于用户已经阅读，外部通道失败必须保留状态。
+end note
+@enduml

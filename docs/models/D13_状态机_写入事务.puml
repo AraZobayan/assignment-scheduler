@@ -1,0 +1,38 @@
+@startuml D13_状态机_写入事务
+' 日历写入事务状态机：明确失败安全重试，未知结果先对账
+skinparam dpi 170
+skinparam defaultFontName "Microsoft YaHei"
+skinparam shadowing false
+skinparam ArrowColor #2F5597
+skinparam state {
+  BackgroundColor #F5F9FF
+  BorderColor #2F5597
+  FontColor #1F2937
+  FontSize 15
+}
+skinparam stateArrowFontSize 13
+
+[*] --> PREVIEW : 生成待写清单
+PREVIEW --> PENDING : 学生确认 ※
+PREVIEW --> [*] : 取消
+PENDING --> WRITING : Worker 取事件
+WRITING --> WRITTEN : 保存 externalEventId
+WRITING --> RETRYING : 明确失败且可安全重试
+RETRYING --> WRITING : 退避重试（≤ 5 次）
+RETRYING --> PENDING : 学生手动重试
+RETRYING --> FAILED : 超过重试上限
+FAILED --> PENDING : 学生手动重试
+FAILED --> [*] : 放弃
+
+WRITING --> UNCERTAIN : 请求后超时／结果未知
+UNCERTAIN --> WRITTEN : 对账找到 eventId
+UNCERTAIN --> PENDING : 对账确认尚未创建
+
+WRITTEN --> REVOKING : 学生撤销 ※
+REVOKING --> REVOKED : deleteEvent 成功
+REVOKING --> WRITTEN : 删除失败，外部事件保留
+REVOKED --> [*]
+
+note right of WRITTEN : 不变式：进入 WRITTEN 必然已记录 eventId
+note bottom of UNCERTAIN : 未知不是失败或成功；对账未解开就停留在此，禁止再次创建
+@enduml

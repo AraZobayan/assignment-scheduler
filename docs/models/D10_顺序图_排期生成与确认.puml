@@ -1,0 +1,65 @@
+@startuml D10_顺序图_排期生成与确认
+' UC-05 / UC-06 排期草稿生成与接受 —— 设计级顺序图
+skinparam dpi 160
+skinparam defaultFontName "Microsoft YaHei"
+skinparam shadowing false
+skinparam sequenceMessageAlign left
+skinparam ArrowColor #2F5597
+skinparam ParticipantBackgroundColor #DCE6F5
+skinparam ParticipantBorderColor #2F5597
+skinparam NoteBackgroundColor #FFF7E0
+skinparam NoteBorderColor #C9A227
+autonumber
+
+actor "学生" as U
+participant "周排期视图\n(Web SPA)" as UI
+participant "排期 API" as API
+participant "排期应用服务" as APP
+participant "排期引擎\nScheduler（确定性）" as ALG
+participant "规划端口\n(模型 / 规则降级)" as PLAN
+database "作业库" as DB
+database "草稿库" as DRAFT
+
+U -> UI : 点击「生成排期」
+UI -> API : POST /api/schedules {week, prefs}
+API -> APP : generateDraft(userId, week, prefs)
+APP -> DB : 读取已确认作业与已有子任务
+APP -> PLAN : decomposeAndEstimate(assignments, history)
+PLAN --> APP : 子任务列表 + 估算工时 + 依据
+APP -> DB : 保存子任务（来源=AI，可人工修正）
+APP -> DB : 读取空闲时段、不可占用时间、日历忙闲
+APP -> ALG : schedule(tasks, slots, deadlines, prefs)
+ALG -> ALG : 硬约束校验 + 按截止优先级贪心填充 + 生成理由
+ALG --> APP : 排期项 + 逐条理由 + 高风险日 + 缺口
+APP -> DRAFT : 保存草稿 v1（状态=DRAFT，含理由）
+APP --> API : draftId + items + reasons + risks
+API --> UI : 草稿视图
+UI --> U : 展示草稿（理由、风险、缺口）
+
+alt 空闲不足
+  APP --> UI : 缺口工时 + 建议（延后低优 / 增加时段）
+  UI --> U : 显式提示，不静默丢任务
+end
+
+loop 学生未接受
+  U -> UI : 拖动时间块 / 打回重排
+  UI -> API : PATCH /api/schedules/{id} {constraints, pinned, version}
+  API -> APP : adjustDraft(draftId, constraints, version)
+  APP -> ALG : reschedule(withConstraints, preservePinned)
+  ALG --> APP : 新草稿
+  APP -> DRAFT : 保存草稿 v(n+1)（校验 version 与 pinned 不变式）
+  APP --> UI : 更新后的草稿
+end
+
+U -> UI : 点击「接受草稿」
+UI -> API : POST /api/schedules/{id}/accept {version}
+API -> APP : acceptDraft(draftId, version)
+APP -> DRAFT : 状态 DRAFT → ACTIVE（版本不匹配则 409）
+APP --> UI : 已生效
+UI --> U : 计划生效（日历尚未写入）
+
+note over U, DRAFT
+  ※ 人工交接点②：拖动后的时间块默认 pinned，后续重排不得静默移动；
+  草稿生效前必须由学生接受。本流程不写外部日历（D11 独立确认）
+end note
+@enduml

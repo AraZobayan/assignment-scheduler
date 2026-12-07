@@ -1,0 +1,87 @@
+@startuml D11_顺序图_日历写入与撤销
+' UC-12 日历写入与撤销 —— Outbox、未知结果对账与补偿
+skinparam dpi 160
+skinparam defaultFontName "Microsoft YaHei"
+skinparam shadowing false
+skinparam sequenceMessageAlign left
+skinparam ArrowColor #2F5597
+skinparam ParticipantBackgroundColor #DCE6F5
+skinparam ParticipantBorderColor #2F5597
+skinparam NoteBackgroundColor #FFF7E0
+skinparam NoteBorderColor #C9A227
+autonumber
+
+actor "学生" as U
+participant "周排期视图" as UI
+participant "日历 API" as API
+participant "日历同步服务" as SYNC
+participant "Outbox\n(PostgreSQL)" as OB
+participant "工作进程\nWorker" as WK
+participant "日历适配器" as ADP
+participant "日历服务" as CAL
+participant "审计日志" as AUD
+
+U -> UI : 点击「写入日历」
+UI -> API : POST /api/calendar/writes/preview {itemIds}
+API -> SYNC : preview(userId, items)
+SYNC -> ADP : listBusy(range)
+ADP -> CAL : 查询忙闲（不含标题与详情）
+CAL --> ADP : busyIntervals
+SYNC --> UI : 待写清单 + 冲突标记
+UI --> U : ※ 勾选并确认（跳过／换时段／强制）
+
+U -> UI : 确认写入
+UI -> API : POST /api/calendar/writes {items, confirmToken, idempotencyKey}
+API -> SYNC : commit(items, confirmToken, idempotencyKey)
+SYNC -> OB : 本地事务：CalendarWriteTxn(PENDING) + Outbox
+SYNC --> API : txnId（持久化待写状态）
+OB -> WK : 至少一次转发并消费；按 event_id 去重
+WK -> ADP : insertEvent(item, idempotencyKey)
+ADP -> CAL : POST /events
+
+alt 明确返回成功
+  CAL --> ADP : eventId
+  ADP --> WK : eventId
+  WK -> OB : 保存 externalEventId 并置 WRITTEN
+  WK -> AUD : 记录 txnId / eventId / 通道结果
+else 明确失败且可安全重试
+  WK -> OB : 置 RETRYING；指数退避（≤5 次）
+  alt 超过重试上限
+    WK -> OB : 置 FAILED 并通知学生
+  end
+else 请求后超时／结果未知
+  WK -> OB : 置 UNCERTAIN；禁止直接再次创建
+  WK -> ADP : reconcile(txnId, idempotencyKey)
+  ADP -> CAL : 按供应商能力查询／对账
+  alt 找到外部事件
+    CAL --> ADP : eventId
+    ADP --> WK : eventId
+    WK -> OB : 保存 externalEventId 并置 WRITTEN
+  else 确认尚未创建
+    WK -> OB : 回到 PENDING，允许安全重试
+  else 仍无法确认
+    WK -> OB : 保持 UNCERTAIN 并提示人工核对
+  end
+end
+
+UI --> U : 状态真实可见；成功后提供撤销入口
+U -> UI : 点击「撤销」
+UI -> API : POST /api/calendar/writes/{txnId}/undo
+API -> SYNC : undo(txnId)
+SYNC -> OB : 置 REVOKING 并写撤销事件
+OB -> WK : 至少一次出队
+WK -> ADP : deleteEvent(externalEventId)
+ADP -> CAL : DELETE /events/{eventId}
+
+alt 删除成功
+  WK -> OB : 置 REVOKED
+  WK -> AUD : 记录撤销结果
+else 删除失败
+  WK -> OB : 回到 WRITTEN；提示原因并允许重试
+end
+
+note over U, AUD
+  本地 Outbox 不保证外部恰好一次；UNCERTAIN 未解开前不得盲目重试。
+  计划 ACTIVE 与外部 WRITTEN 相互独立，撤销只回滚外部副作用。
+end note
+@enduml

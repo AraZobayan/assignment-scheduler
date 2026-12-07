@@ -1,0 +1,29 @@
+{
+  "name": "assignment-scheduler",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev:web": "vite apps/web",
+    "dev:api": "node --watch apps/api/server.js",
+    "dev:worker": "node apps/worker/main.js",
+    "queue:probe": "node apps/worker/probe.js",
+    "build": "tsc --noEmit -p apps/web && vite build apps/web",
+    "test": "node --test apps/api/app.test.js"
+  },
+  "dependencies": {
+    "bullmq": "^5.0.0",
+    "fastify": "^5.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "~5.9.0",
+    "vite": "^7.0.0"
+  }
+}
