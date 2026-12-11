@@ -14,7 +14,24 @@ npm test
 npm run build
 ```
 
-分别在两个终端运行 `npm run dev:api` 和 `npm run dev:web`。打开 http://localhost:5173，页面显示“API 已连接”即表示 React → Vite 代理 → Fastify 链路正常。API 进程健康端点为 `GET /api/health`。这一步只需要 Node.js。
+分别在两个终端运行 `npm run dev:api` 和 `npm run dev:web`。打开 http://localhost:5173，点击「填入示例 → 解析说明」，修改作业名称后点「确认入库」。刷新后从「已导入作业」核对保存结果。API 进程健康端点为 `GET /api/health`。
+
+### 作业导入与确认（UC-01、UC-03）
+
+每次导入一份作业。可手填、粘贴说明或邮件正文，也可在浏览器读取 TXT、MD、DOCX、带文字层的 PDF 和 EML。文件上限 5 MB，PDF 上限 50 页。对于包含多项作业的大纲，先在文本框里保留本次作业的内容，最多 12000 字。
+
+本地规则识别带标签的字段和明确的年月日、时分。置信度是规则匹配强度或模型返回的分数，低于 80% 的候选项和缺失的必填项会标黄。取消会删除草稿，保留输入框中的文字供修改。确认后才会生成可供排期使用的作业。
+
+开发环境默认用 PGlite 保存到 `.data/assignments`。可在启动 API 前设置 `DATABASE_URL=postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler` 连接下方 Compose 中的 PostgreSQL。开发版使用浏览器的 HttpOnly Cookie 区分用户，联调请保持同一主机名和 Cookie。接入账号系统时将 `req.owner` 绑定到已登录用户。
+
+可选 AI 解析由 API 进程读取环境变量 `IMPORT_AI_URL`（完整的 Chat Completions 兼容地址）、`IMPORT_AI_MODEL` 和 `IMPORT_AI_KEY`。配置地址和模型后，页面会提供勾选项。勾选后服务端会遮盖常见的姓名、学号和邮箱标记，再发给模型。总超时 8 秒，最多重试一次，失败时切换到本地规则。
+
+| 接口 | 请求及响应 |
+| --- | --- |
+| `POST /api/imports` | 传入 `{source, text, useAI}`。来源取 `text / email / file / manual`，手填可省略正文。返回 `sessionId`、7 天有效期、解析方式和含原文依据的候选字段。 |
+| `DELETE /api/imports/:id` | 取消未确认的草稿。 |
+| `POST /api/imports/:id/confirm` | 传入 `{fields: {course, title, deadline_at, deliverable, constraints}}`，仅 constraints 选填。时间使用北京时间 `YYYY-MM-DDTHH:mm`。首次写入返回 201，同内容重试返回 200，冲突返回 409，会话失效返回 410。 |
+| `GET /api/assignments` | 读取当前浏览器的已确认作业。排期端取 `assignments[]` 的 `id, course, title, dueAt, deliverable, constraints`，其中 `dueAt` 为 UTC ISO 时间。字段来源及修正保存在 `parsedFields` 和 `corrections`。 |
 
 开发后台任务时，先启动 Docker，再运行：
 

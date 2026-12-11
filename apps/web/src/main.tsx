@@ -1,17 +1,246 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import {
+  ArrowRight, BookOpenCheck, Check, CheckCircle2, ClipboardList, FileText, FileUp,
+  History, Inbox, Mail, PenLine, ScanText, Sparkles, X,
+} from 'lucide-react'
+import { readFile } from './readFile'
+import './style.css'
+
+const example = `课程：系统设计与分析
+作业名称：智能排期助手原型设计
+截止时间：2027年1月8日 23:59
+交付物：交互原型链接与设计说明 PDF
+其他要求：三人一组，说明文档不超过 10 页。`
+const sources = [
+  { id: 'text', name: '粘贴文本', icon: FileText },
+  { id: 'file', name: '上传文件', icon: FileUp },
+  { id: 'email', name: '邮件正文', icon: Mail },
+] as const
+const formFields = [
+  { id: 'course', name: '课程名称', max: 120, hint: '填写所属课程' },
+  { id: 'title', name: '作业名称', max: 200, hint: '填写作业标题' },
+  { id: 'deadline_at', name: '截止时间', max: 16, hint: '北京时间' },
+  { id: 'deliverable', name: '交付物', max: 1000, hint: '需提交的文件或成果' },
+  { id: 'constraints', name: '其他要求', max: 1000, hint: '格式、字数或分组等限制（选填）' },
+] as const
+type Source = typeof sources[number]['id']
+type Field = typeof formFields[number]['id']
+type Values = Record<Field, string>
+type Candidate = { value: string; confidence: number; evidence: string }
+type Session = {
+  sessionId: string
+  method: 'rules' | 'ai' | 'manual'
+  fields: Partial<Record<Field, Candidate>>
+  fallback?: boolean
+}
+type Assignment = Omit<Values, 'deadline_at'> & { id: string; dueAt: string }
+const empty = { course: '', title: '', deadline_at: '', deliverable: '', constraints: '' }
+
+async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const res = await fetch('/api/' + path, {
+    method, ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  })
+  if (res.status === 204) return undefined as T
+  const data = await res.json().catch(() => null)
+  if (!res.ok || !data) throw Error(res.status < 500 && data?.message || '服务暂时不可用，请稍后重试。')
+  return data
+}
 
 function App() {
-  const [status, setStatus] = useState('正在连接 API…')
-  useEffect(() => {
-    fetch('/api/health')
-      .then(async response => {
-        if (!response.ok || (await response.json()).status !== 'ok') throw new Error()
-        setStatus('API 已连接')
+  const [source, setSource] = useState<Source>('text')
+  const [text, setText] = useState('')
+  const [fileName, setFileName] = useState('')
+  const [session, setSession] = useState<Session>()
+  const [values, setValues] = useState<Values>(empty)
+  const [assignments, setAssignments] = useState<Assignment[]>([])
+  const [saved, setSaved] = useState<Assignment>()
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
+  const [available, setAvailable] = useState(false)
+  const [useAI, setUseAI] = useState(false)
+  const history = useRef<HTMLDialogElement>(null)
+  const review = useRef<HTMLElement>(null)
+  const locked = !!session || !!busy
+  const tooLong = text.length > 12000
+  const needsReview = session && formFields.some(({ id }) => {
+    const candidate = session.fields[id]
+    return candidate ? candidate.confidence < 0.8 && candidate.value === values[id] : id !== 'constraints' && !values[id]
+  })
+
+  async function run(label: string, action: () => Promise<void>) {
+    setBusy(label)
+    setError('')
+    try {
+      await action()
+    } catch (e) {
+      setError(e instanceof Error && !(e instanceof TypeError) ? e.message : '请检查 API 连接后重试。')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  function load() {
+    return run('加载中', async () => {
+      const result = await api<{ assignments: Assignment[]; aiAvailable: boolean }>('assignments')
+      setAssignments(result.assignments)
+      setAvailable(result.aiAvailable)
+    })
+  }
+  useEffect(() => { void load() }, [])
+
+  function selectFile(file?: File) {
+    if (!file) return
+    void run('读取中', async () => {
+      const content = (await readFile(file)).trim()
+      if (!content) throw Error('文件中未找到文字，请改为粘贴说明或手动填写。')
+      setFileName(file.name)
+      setText(content)
+    })
+  }
+
+  function start(manual: boolean) {
+    void run('解析中', async () => {
+      const draft = await api<Session>('imports', 'POST',
+        manual ? { source: 'manual' } : { source, text, useAI })
+      const next = { ...empty }
+      for (const { id } of formFields) next[id] = draft.fields[id]?.value ?? ''
+      setValues(next)
+      setSession(draft)
+      requestAnimationFrame(() => {
+        if (window.innerWidth < 800) review.current?.scrollIntoView({ block: 'start' })
+        document.getElementById('course')?.focus({ preventScroll: true })
       })
-      .catch(() => setStatus('无法连接 API，请检查本地服务是否已启动。'))
-  }, [])
-  return <main><h1>智能作业排期与提醒助手</h1><p role="status">{status}</p></main>
+    })
+  }
+
+  function cancel() {
+    if (!session) return
+    void run('取消中', async () => {
+      const result = await fetch('/api/imports/' + session.sessionId, { method: 'DELETE' })
+      if (!result.ok && result.status !== 410) throw Error('取消失败，请重试。')
+      setSession(undefined)
+      setValues(empty)
+      window.scrollTo(0, 0)
+    })
+  }
+
+  function confirm() {
+    if (!session) return
+    void run('保存中', async () => {
+      const { assignment } = await api<{ assignment: Assignment }>('imports/' + session.sessionId + '/confirm', 'POST', { fields: values })
+      setAssignments(items => [assignment, ...items.filter(item => item.id !== assignment.id)])
+      setSaved(assignment)
+      setSession(undefined)
+      setValues(empty)
+      setText('')
+      setFileName('')
+      window.scrollTo(0, 0)
+    })
+  }
+
+  return <>
+    <header><div className="bar">
+      <div className="brand"><span><BookOpenCheck size={22} /></span>作业排期助手</div>
+      <button className="history" onClick={() => { history.current?.showModal(); void load() }} disabled={!!busy}>
+        <History size={17} />已导入作业 <b>{assignments.length}</b>
+      </button>
+    </div></header>
+    <main>
+      <div className="heading"><h1>导入作业</h1>
+        <ol>{['录入说明', '核对信息', '完成'].map((label, index) => {
+          const step = saved ? 2 : session ? 1 : 0
+          return <li key={label} className={index <= step ? 'active' : ''} aria-current={index === step ? 'step' : undefined}>
+            <span>{index < step ? <Check size={14}/> : index + 1}</span>{label}
+          </li>
+        })}</ol>
+      </div>
+      {error && <p className="error" role="alert">{error}</p>}
+      {saved ? <section className="success">
+        <CheckCircle2 size={40}/><h2>作业已确认入库</h2>
+        <p>{saved.course} · {saved.title}</p><p>截止于 {formatDate(saved.dueAt)}（北京时间）</p>
+        <button className="primary" onClick={() => setSaved(undefined)}>继续导入<ArrowRight size={17}/></button>
+      </section> : <div className="columns">
+        <section className="input-panel">
+          <h2><ScanText/>作业说明</h2>
+          <div className="tabs">{sources.map(({ id, name, icon: Icon }) =>
+            <button key={id} disabled={locked} aria-pressed={id === source} onClick={() => {
+              setSource(id); setError(''); setFileName('')
+            }}><Icon/>{name}</button>)}</div>
+          {source !== 'text' && !session && <label className="upload">
+            <FileUp/>{fileName || (source === 'email' ? '选择转发邮件（.eml）' : '选择 PDF、DOCX、TXT 或 MD 文件')}
+            <input type="file" disabled={locked} accept={source === 'email' ? '.eml' : '.pdf,.docx,.txt,.md'}
+              onChange={e => { selectFile(e.target.files?.[0]); e.target.value = '' }}/>
+          </label>}
+          <div className="editor">
+            <textarea aria-label="作业说明原文" readOnly={locked} value={text}
+              onChange={e => { setText(e.target.value); setFileName('') }}
+              placeholder={source === 'email' ? '粘贴教师邮件正文，或选择 EML 文件…' : '在这里粘贴一份作业说明…\n\n建议包含课程名称、作业标题、截止时间和提交要求。'}/>
+            <div className="tools">
+              {!locked && (text ? <button onClick={() => { setText(''); setFileName('') }}>清空</button>
+                : <button onClick={() => setText(example)}><ClipboardList/>填入示例</button>)}
+              <span className={tooLong ? 'warn' : ''}>{text.length} / 12000</span>
+            </div>
+          </div>
+          {tooLong && <p className="warn">请保留本次作业的说明，缩短至 12000 字以内。</p>}
+          {available && !locked && <label className="ai"><input type="checkbox" checked={useAI} onChange={e => setUseAI(e.target.checked)}/>将脱敏后的说明发送给 AI 辅助解析</label>}
+          <div className="actions">
+            {session ? <button onClick={cancel} disabled={!!busy}>返回修改原文</button> : <>
+              <button onClick={() => start(true)} disabled={locked}><PenLine/>手动填写</button>
+              <button className="primary" disabled={locked || !text.trim() || tooLong} onClick={() => start(false)}>
+                <Sparkles/>{busy === '解析中' ? busy : '解析说明'}
+              </button>
+            </>}
+          </div>
+        </section>
+        <section ref={review}>
+          <h2><ClipboardList/>核对信息</h2>
+          {session && session.method !== 'manual' && <p className="notice" role="status">
+            {session.fallback ? 'AI 暂不可用，已切换到本地规则。' : session.method === 'ai' ? 'AI 解析结果。' : '本地规则解析结果。'}
+            {needsReview ? '请重点核对标黄项。' : '请对照原文确认。'}
+          </p>}
+          <form onSubmit={e => { e.preventDefault(); confirm() }}>
+            {formFields.map(({ id, name, max, hint }) => {
+              const field = session?.fields[id]
+              const edited = values[id] !== (field?.value ?? '')
+              const missing = !field && id !== 'constraints'
+              const warn = session && session.method !== 'manual' && !edited && (missing || (field && field.confidence < 0.8))
+              const input = {
+                id, disabled: !session || !!busy, required: id !== 'constraints', maxLength: max,
+                placeholder: hint, value: values[id],
+                onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setValues({ ...values, [id]: e.target.value }),
+              }
+              return <div key={id} className={'field' + (warn ? ' attention' : '')}>
+                <label htmlFor={id}>{name}{id === 'deadline_at' && <small>北京时间</small>}
+                  {edited ? <span>手动填写</span> : field ? <span>{warn && '请核对 · '}置信度 {Math.round(field.confidence * 100)}%</span> : warn ? <span>待补充</span> : null}
+                </label>
+                {id === 'constraints' || id === 'deliverable' ? <textarea {...input} rows={2}/> :
+                  <input {...input} type={id === 'deadline_at' ? 'datetime-local' : 'text'}/>}
+                {field && <small className="evidence">原文「{field.evidence}」</small>}
+              </div>
+            })}
+            <div className="actions">
+              <button type="button" disabled={!session || !!busy} onClick={cancel}>取消</button>
+              <button className="primary" disabled={!session || !!busy}><Check/>{busy === '保存中' ? busy : '确认入库'}</button>
+            </div>
+          </form>
+        </section>
+      </div>}
+    </main>
+    <dialog ref={history} aria-label="已导入作业">
+      <h2>已导入作业<button aria-label="关闭" onClick={() => history.current?.close()}><X/></button></h2>
+      {error && <p role="alert">{error}</p>}
+      {!assignments.length && <p className="empty"><Inbox/>{busy || '还没有已确认的作业'}</p>}
+      {assignments.map(item => <details key={item.id}>
+        <summary>{item.title}<small>{item.course} · {formatDate(item.dueAt)} 截止</small></summary>
+        <p>{item.deliverable}</p><p>{item.constraints}</p>
+      </details>)}
+    </dialog>
+  </>
+}
+
+function formatDate(date: string) {
+  return new Date(date).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short', hour12: false })
 }
 
 createRoot(document.getElementById('root')!).render(<App />)
