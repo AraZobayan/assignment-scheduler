@@ -1,0 +1,139 @@
+:root {
+  font: 15px/1.6 Inter, "Microsoft YaHei", "PingFang SC", sans-serif;
+  color: #182939;
+  background: #f4f7f9;
+  --muted: #647585;
+  --line: #dce4e9;
+  --accent: #087c72;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, ol { margin: 0 }
+button, textarea, input { font: inherit; color: inherit }
+button, label.upload { cursor: pointer }
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  background: transparent;
+  border: 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+button:hover:enabled { background: #edf3f5 }
+button:disabled { cursor: default; color: #8494a0 }
+button:focus-visible, label.upload:focus-within, summary:focus-visible { outline: 3px solid #75bdb9 }
+svg { flex-shrink: 0 }
+button svg { width: 17px; height: 17px }
+header { background: white; border-bottom: 1px solid var(--line) }
+.bar, main { width: min(1120px, 92%); margin: auto }
+.bar, .brand, .heading, ol, li, h2, .tools, .actions, .field label, .upload, .ai {
+  display: flex; align-items: center; gap: 10px;
+}
+.bar, .heading, .tools, .actions { justify-content: space-between }
+.bar { min-height: 68px }
+.brand { font-size: 18px; font-weight: 700 }
+.brand span, li span, .history b { display: grid; place-items: center }
+.brand span { background: var(--accent); color: white; width: 36px; height: 36px; border-radius: 10px }
+.history { font-size: 14px; color: #425466 }
+.history b { background: #eff3f6; border-radius: 6px; min-width: 23px; padding: 0 5px }
+.heading { margin: 32px 0 24px }
+h1 { font-size: 28px; letter-spacing: -.03em }
+ol { padding: 0; font-size: 14px; color: var(--muted) }
+li { gap: 8px }
+li span { border-radius: 50%; width: 23px; height: 23px; background: #e4eaef; font-weight: 600 }
+li + li::before { content: ''; height: 1px; width: 32px; background: #ccd8e0; margin-right: 3px }
+.active { color: var(--accent); font-weight: 600 }
+.active span { background: var(--accent); color: white }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; padding-bottom: 36px }
+section, dialog {
+  min-width: 0;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 26px 28px;
+  box-shadow: 0 3px 8px #12354b04;
+}
+h2 { font-size: 18px; line-height: 1.5; margin-bottom: 22px }
+h2 svg { color: var(--accent); width: 21px }
+.input-panel, .editor { display: flex; flex-direction: column }
+.tabs { display: flex; padding: 4px; margin-bottom: 18px; background: #f0f4f6; border-radius: 10px }
+.tabs button { flex: 1; padding: 8px 0; font-size: 14px; color: #536777 }
+.tabs [aria-pressed=true], .tabs [aria-pressed=true]:hover:enabled {
+  color: var(--accent);
+  background: white;
+  box-shadow: 0 1px 4px #263c5020;
+  font-weight: 600;
+}
+.upload {
+  position: relative; justify-content: center; color: var(--accent); padding: 16px;
+  border: 1px dashed #86bcb8; margin-bottom: 14px; border-radius: 8px; overflow-wrap: anywhere;
+}
+.upload input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer }
+.editor, .field input, .field textarea {
+  border: 1px solid #ced9e0;
+  border-radius: 8px;
+  width: 100%;
+  display: block;
+  outline: none;
+  background: #fff;
+}
+.editor { display: flex; flex: 1; min-height: 310px; padding: 16px 16px 10px }
+.editor textarea {
+  flex: 1; border: none; outline: none; padding: 0; resize: none; min-height: 220px; line-height: 1.95;
+}
+textarea::placeholder, input::placeholder { color: #8695a2; opacity: 1 }
+.tools, small, .field span, .ai, .notice { color: var(--muted); font-size: 13px; font-weight: 400 }
+.tools button { color: var(--accent); padding: 6px 0 }
+.tools span, .field span, dialog h2 button { margin-left: auto }
+.actions { margin-top: 24px; gap: 8px }
+.actions button { min-height: 44px; padding: 10px 18px }
+.actions button:first-child { border: 1px solid var(--line) }
+.primary { background: var(--accent); color: white; font-weight: 600; padding-inline: 22px }
+.primary:enabled:hover { background: #05685f }
+.primary:disabled { background: #e6edf0; color: #718392 }
+.ai { margin-top: 12px; accent-color: var(--accent) }
+.field + .field { margin-top: 12px }
+.field label { font-weight: 600; margin-bottom: 6px; font-size: 14px }
+.field input, .field textarea { padding: 9px 12px; min-height: 43px; resize: vertical; line-height: 1.5 }
+.field :disabled { background: #f8fafb; border-color: #e1e8ed; color: #8494a0; opacity: 1 }
+.field span { color: var(--accent) }
+.attention span, .warn { color: #92520c }
+.attention input, .attention textarea { background: #fffbf1; border-color: #d7a654 }
+.field input:focus, .field textarea:focus, .editor:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px #087c7217 }
+.evidence { display: block; overflow-wrap: anywhere; margin-top: 5px; max-height: 84px; overflow: auto }
+.notice { margin: -10px 0 16px }
+@media (min-width: 800px) {
+  form .actions {
+    position: sticky; bottom: 0; background: white; margin-top: 10px;
+    padding: 12px 0; margin-bottom: -12px;
+  }
+}
+.error { margin-bottom: 16px; padding: 12px; background: #ffebe8; color: #a23823; border-radius: 8px }
+.success { text-align: center; padding: 58px 20px; overflow-wrap: anywhere }
+.success > svg { color: var(--accent) }
+.success h2 { justify-content: center; margin: 12px 0 }
+.success button { margin-top: 24px }
+dialog { width: min(92%, 520px); max-height: 75vh; color: inherit; overflow-wrap: anywhere }
+dialog::backdrop { background: #10213155 }
+details { border-top: 1px solid var(--line); padding: 14px 0 }
+summary { cursor: pointer; font-weight: 600 }
+summary small { display: block }
+details p { margin-top: 10px; white-space: pre-wrap }
+.empty { display: grid; justify-items: center; gap: 12px; padding: 40px 0; color: var(--muted) }
+@media (max-width: 799px) {
+  .columns { grid-template-columns: minmax(0, 1fr); gap: 16px }
+  .heading { flex-wrap: wrap; margin: 20px 0; gap: 12px }
+  h1 { font-size: 24px }
+  section, dialog { padding: 20px 16px; scroll-margin-top: 14px }
+  .brand { font-size: 16px; gap: 7px }
+  .bar { min-height: 60px }
+  .history { padding-inline: 0 }
+  li + li::before { width: 18px }
+  .editor { min-height: 260px; padding: 12px }
+  .editor textarea { min-height: 190px }
+  .tabs button { gap: 4px; font-size: 13px }
+  .actions button { padding-inline: 12px }
+  .field input, .field textarea, .editor textarea { font-size: 16px; min-width: 0 }
+}

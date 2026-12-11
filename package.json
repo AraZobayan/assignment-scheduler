@@ -12,11 +12,17 @@
     "dev:worker": "node apps/worker/main.js",
     "queue:probe": "node apps/worker/probe.js",
     "build": "tsc --noEmit -p apps/web && vite build apps/web",
-    "test": "node --test apps/api/app.test.js"
+    "test": "node --test apps/api/*.test.js"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "bullmq": "^5.0.0",
     "fastify": "^5.0.0",
+    "fflate": "^0.8.4",
+    "lucide-react": "^1.90.0",
+    "pdfjs-dist": "^6.5.438",
+    "pg": "^8.23.1",
+    "postal-mime": "^4.2.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
