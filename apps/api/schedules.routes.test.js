@@ -1,0 +1,166 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { scheduleRoutes } from './schedules/routes.js'
+import { cloneSampleInput, sampleScheduleInput } from './schedules/sample.js'
+
+/**
+ * 轻量路由测试：不依赖 Fastify，只验证路由处理器的参数、状态码和 owner 隔离。
+ * 真正的 Fastify 注册与 Cookie 联调放在 npm run dev:api 后按 README 的 curl 验证。
+ */
+function createHarness() {
+  const routes = []
+
+  function match(pattern, pathname) {
+    const patternParts = pattern.split('/')
+    const pathParts = pathname.split('/')
+    if (patternParts.length !== pathParts.length) return null
+    const params = {}
+    for (let i = 0; i < patternParts.length; i += 1) {
+      if (patternParts[i].startsWith(':')) {
+        params[patternParts[i].slice(1)] = decodeURIComponent(pathParts[i])
+      } else if (patternParts[i] !== pathParts[i]) {
+        return null
+      }
+    }
+    return params
+  }
+
+  async function invoke(method, url, { body, headers = {} } = {}) {
+    const [pathname, search = ''] = url.split('?')
+    const query = Object.fromEntries(new URLSearchParams(search))
+    for (const route of routes) {
+      if (route.method !== method) continue
+      const params = match(route.path, pathname)
+      if (!params) continue
+      const reply = {
+        statusCode: 200,
+        payload: undefined,
+        code(statusCode) {
+          this.statusCode = statusCode
+          return this
+        },
+        send(payload) {
+          this.payload = payload
+          return this
+        },
+      }
+      await route.handler({ body, headers, params, query }, reply)
+      return {
+        statusCode: reply.statusCode,
+        body: reply.payload,
+        json() {
+          return this.body
+        },
+      }
+    }
+    return { statusCode: 404, body: null, json: () => null }
+  }
+
+  const app = {
+    log: { error() {} },
+    post(path, handler) {
+      routes.push({ method: 'POST', path, handler })
+    },
+    get(path, handler) {
+      routes.push({ method: 'GET', path, handler })
+    },
+    patch(path, handler) {
+      routes.push({ method: 'PATCH', path, handler })
+    },
+    inject(options) {
+      return invoke(options.method ?? 'GET', options.url, {
+        body: options.payload,
+        headers: options.headers,
+      })
+    },
+  }
+
+  return { app, invoke }
+}
+
+test('路由：生成、查询、锁定、重排、接受与陈旧版本冲突', async () => {
+  const { app, invoke } = createHarness()
+  app.get('/api/assignments', async (request, reply) => {
+    request.params = request.params ?? {}
+    return reply.send({ assignments: sampleScheduleInput.assignments })
+  })
+  await scheduleRoutes(app, {
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+  })
+
+  const { assignments, ...bodyWithoutAssignments } = cloneSampleInput()
+  const headers = { cookie: 'sid=alice' }
+  const created = await invoke('POST', '/api/schedules', {
+    body: bodyWithoutAssignments,
+    headers,
+  })
+  assert.equal(created.statusCode, 201, JSON.stringify(created.body))
+  const draft = created.json()
+  assert.equal(draft.status, 'DRAFT')
+  assert.equal(draft.version, 1)
+  assert.equal(draft.week, '2027-02-08')
+  assert.equal(draft.summary.unscheduledMinutes, 36)
+
+  const read = await invoke('GET', `/api/schedules/${draft.id}`, { headers })
+  assert.equal(read.statusCode, 200)
+  assert.deepEqual(read.json().items, draft.items)
+
+  const privateRead = await invoke('GET', `/api/schedules/${draft.id}`, {
+    headers: { cookie: 'sid=bob' },
+  })
+  assert.equal(privateRead.statusCode, 404)
+  assert.equal(privateRead.json().code, 'SCHEDULE_NOT_FOUND')
+
+  const lockedItem = draft.items.find(item => item.taskId === 't-db-design')
+  assert.ok(lockedItem)
+
+  const locked = await invoke('PATCH', `/api/schedules/${draft.id}`, {
+    headers,
+    body: {
+      version: 1,
+      actions: [{ type: 'lock', itemId: lockedItem.id }],
+    },
+  })
+  assert.equal(locked.statusCode, 200, JSON.stringify(locked.body))
+  assert.equal(locked.json().version, 2)
+
+  const replanned = await invoke('PATCH', `/api/schedules/${draft.id}`, {
+    headers,
+    body: { version: 2, replan: true },
+  })
+  assert.equal(replanned.statusCode, 200, JSON.stringify(replanned.body))
+  assert.equal(replanned.json().version, 3)
+  const preserved = replanned.json().items.find(item => item.id === lockedItem.id)
+  assert.ok(preserved)
+  assert.equal(preserved.start, lockedItem.start)
+  assert.equal(preserved.end, lockedItem.end)
+  assert.equal(preserved.locked, true)
+
+  const stale = await invoke('POST', `/api/schedules/${draft.id}/accept`, {
+    headers,
+    body: { version: 2 },
+  })
+  assert.equal(stale.statusCode, 409)
+  assert.equal(stale.json().code, 'VERSION_CONFLICT')
+
+  const accepted = await invoke('POST', `/api/schedules/${draft.id}/accept`, {
+    headers,
+    body: { version: 3 },
+  })
+  assert.equal(accepted.statusCode, 200, JSON.stringify(accepted.body))
+  assert.equal(accepted.json().status, 'ACTIVE')
+
+  const duplicate = await invoke('POST', '/api/schedules', {
+    body: bodyWithoutAssignments,
+    headers,
+  })
+  assert.equal(duplicate.statusCode, 409)
+  assert.equal(duplicate.json().code, 'SCHEDULE_EXISTS')
+
+  const missingVersion = await invoke('POST', `/api/schedules/${draft.id}/accept`, {
+    headers,
+    body: {},
+  })
+  assert.equal(missingVersion.statusCode, 400)
+  assert.equal(missingVersion.json().code, 'VALIDATION_ERROR')
+})
