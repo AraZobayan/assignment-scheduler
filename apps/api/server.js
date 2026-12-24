@@ -3,6 +3,8 @@ import { createApp } from './app.js'
 const app = createApp({ logger: true }, {
   databaseUrl: process.env.DATABASE_URL,
   directory: process.env.IMPORT_DATA_DIR || '.data/assignments',
+  scheduleDirectory:
+    process.env.SCHEDULE_DATA_DIR || process.env.IMPORT_DATA_DIR || '.data/assignments',
   gateway: {
     url: process.env.IMPORT_AI_URL,
     key: process.env.IMPORT_AI_KEY,
