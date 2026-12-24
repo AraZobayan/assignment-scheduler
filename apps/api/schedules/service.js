@@ -183,7 +183,7 @@ export class ScheduleService {
       availability,
       now: nowIso,
     })
-    const existing = this.repository.findByOwnerWeek(owner, normalized.week)
+    const existing = await this.repository.findByOwnerWeek(owner, normalized.week)
     if (existing) {
       throw new ScheduleError('SCHEDULE_EXISTS', '该周已有排期草稿或生效计划', 409, {
         scheduleId: existing.id,
@@ -215,12 +215,12 @@ export class ScheduleService {
       current: snapshot,
       history: [snapshot],
     }
-    this.repository.save(record)
+    await this.repository.save(record)
     return toView(record, record.current)
   }
 
-  get(owner, id, { version } = {}) {
-    const record = this.repository.get(id)
+  async get(owner, id, { version } = {}) {
+    const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
     }
@@ -240,7 +240,7 @@ export class ScheduleService {
   }
 
   async patch(owner, id, body = {}) {
-    const record = this.repository.get(id)
+    const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
     }
@@ -367,12 +367,12 @@ export class ScheduleService {
     record.version = nextVersion
     record.current = snapshot
     record.updatedAt = nowIso
-    this.repository.save(record)
+    await this.repository.save(record)
     return toView(record, snapshot)
   }
 
   async accept(owner, id, body = {}) {
-    const record = this.repository.get(id)
+    const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
     }
@@ -393,7 +393,31 @@ export class ScheduleService {
     record.status = 'ACTIVE'
     record.acceptedAt = nowIso
     record.updatedAt = nowIso
-    this.repository.save(record)
+
+    const eventPayload = {
+      scheduleId: record.id,
+      owner: record.owner,
+      week: record.week,
+      version: record.version,
+      acceptedAt: nowIso,
+      items: record.current.items.map(item => ({
+        id: item.id,
+        taskId: item.taskId,
+        assignmentId: item.assignmentId,
+        course: item.course,
+        title: item.title,
+        start: item.start,
+        end: item.end,
+        minutes: item.minutes,
+        locked: item.locked === true,
+      })),
+    }
+
+    if (typeof this.repository.acceptWithOutbox === 'function') {
+      await this.repository.acceptWithOutbox(record, eventPayload)
+    } else {
+      await this.repository.save(record)
+    }
     return toView(record, record.current)
   }
 }
