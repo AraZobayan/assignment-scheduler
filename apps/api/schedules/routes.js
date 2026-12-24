@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { ScheduleError } from './scheduler.js'
 import { ScheduleService } from './service.js'
+import { openScheduleStore, PgScheduleRepository } from './repository.js'
 
 function defaultOwnerOf(request) {
   if (request.owner !== undefined && request.owner !== null && request.owner !== '') {
@@ -8,7 +9,8 @@ function defaultOwnerOf(request) {
   }
   const cookie = request.headers?.cookie
   if (cookie) {
-    // 开发态：imports 插件还没有暴露 req.owner 时，用 Cookie 内容的哈希隔离浏览器。
+    const ownerCookie = cookie.match(/(?:^|;\s*)scheduler_owner=([^;]+)/)?.[1]
+    if (ownerCookie) return ownerCookie
     return `cookie:${createHash('sha256').update(cookie).digest('hex').slice(0, 24)}`
   }
   return 'anonymous'
@@ -30,21 +32,52 @@ function sendError(app, reply, error) {
   })
 }
 
-/**
- * 排期路由。需要在 imports 路由之后注册；默认通过 GET /api/assignments
- * 读取当前浏览器的已确认作业，因此不需要耦合 imports 内部实现。
- */
 export async function scheduleRoutes(app, options = {}) {
-  const service =
-    options.scheduleService ??
-    new ScheduleService({
-      repository: options.scheduleRepository,
+  let service = options.scheduleService
+  if (!service) {
+    let storePromise
+    const getRepo = () => {
+      if (options.scheduleRepository) return options.scheduleRepository
+      storePromise ??= openScheduleStore({
+        databaseUrl: options.databaseUrl,
+        directory: options.scheduleDirectory ?? options.directory,
+      })
+        .then(store => {
+          app.addHook('onClose', async () => {
+            await store.close()
+          })
+          return new PgScheduleRepository(store)
+        })
+        .catch(error => {
+          storePromise = undefined
+          throw error
+        })
+      return storePromise
+    }
+    const lazyRepo = {
+      async get(id) {
+        return (await getRepo()).get(id)
+      },
+      async findByOwnerWeek(owner, week) {
+        return (await getRepo()).findByOwnerWeek(owner, week)
+      },
+      async save(record) {
+        return (await getRepo()).save(record)
+      },
+      async acceptWithOutbox(record, payload) {
+        return (await getRepo()).acceptWithOutbox(record, payload)
+      },
+    }
+    service = new ScheduleService({
+      repository: lazyRepo,
       listAssignments: options.listAssignments,
       getAvailability: options.getAvailability,
       now: options.now,
     })
+  }
+
   const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : defaultOwnerOf
-  const inject = options.inject ?? ((injectOptions) => app.inject(injectOptions))
+  const inject = options.inject ?? (injectOptions => app.inject(injectOptions))
 
   async function resolveAssignments(request, body, owner) {
     if (Array.isArray(body.assignments)) return body.assignments
@@ -52,7 +85,6 @@ export async function scheduleRoutes(app, options = {}) {
       const result = await options.listAssignments(owner, request)
       return Array.isArray(result) ? result : (result?.assignments ?? [])
     }
-    // Fastify 的 inject 支持在已就绪的实例上调用其它路由，只转发身份相关请求头。
     const headers = {}
     if (request.headers?.cookie) headers.cookie = request.headers.cookie
     if (request.headers?.authorization) headers.authorization = request.headers.authorization
