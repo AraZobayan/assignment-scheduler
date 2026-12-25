@@ -39,6 +39,19 @@ export class MemoryScheduleRepository {
   }
 }
 
+function taskEstimates(record) {
+  return (record.input.tasks ?? []).map(task => ({
+    taskId: task.id,
+    assignmentId: task.assignmentId,
+    title: task.title,
+    estimateMin: task.estimateMin,
+    remainingMin: task.remainingMin,
+    risk: task.risk,
+    source: task.estimateSource ?? 'provided',
+    basis: task.estimateBasis ?? '',
+  }))
+}
+
 function toView(record, snapshot) {
   return structuredClone({
     id: record.id,
@@ -53,6 +66,7 @@ function toView(record, snapshot) {
     gaps: snapshot.gaps,
     risks: snapshot.risks,
     summary: snapshot.summary,
+    estimates: taskEstimates(record),
   })
 }
 
@@ -96,6 +110,8 @@ function storedInput(normalized) {
       estimateMin: task.estimateMin,
       remainingMin: task.remainingMin,
       risk: task.risk,
+      estimateSource: task.estimateSource,
+      estimateBasis: task.estimateBasis,
     })),
     availability: normalized.availability.map(slot => ({
       id: slot.id,
@@ -154,18 +170,31 @@ export class ScheduleService {
     return parseInstant(raw ?? new Date(), 'now').getTime()
   }
 
-  async generate(owner, input = {}) {
+  /**
+   * @param {string} owner
+   * @param {object} input 客户端输入；其中 assignments 永远被忽略，不能作为确认依据。
+   * @param {{ assignments?: object[] }} [trusted] 仅由路由从服务端已确认作业接口读取后传入。
+   */
+  async generate(owner, input = {}, trusted = {}) {
     const nowMs = this.clockNowMs(input.now)
     const nowIso = new Date(nowMs).toISOString()
 
-    let assignments = input.assignments
+    // 只接受服务端读取的作业；即使调用方在 input 里塞入 assignments 也不使用。
+    let assignments = trusted?.assignments
     if (!Array.isArray(assignments)) {
       if (typeof this.listAssignments !== 'function') {
         throw new ScheduleError('ASSIGNMENTS_UNAVAILABLE', '无法读取已确认作业', 422)
       }
       assignments = await this.listAssignments(owner)
     }
-    if (!Array.isArray(assignments) || assignments.length === 0) {
+    // 只接受“已确认”状态的已入库作业；不接受缺省 status 或未确认对象。
+    assignments = (Array.isArray(assignments) ? assignments : []).filter(
+      assignment =>
+        assignment &&
+        typeof assignment === 'object' &&
+        assignment.status === 'confirmed',
+    )
+    if (assignments.length === 0) {
       throw new ScheduleError('NO_ASSIGNMENTS', '没有已确认的作业，无法生成排期', 422)
     }
 
@@ -177,8 +206,10 @@ export class ScheduleService {
       throw new ScheduleError('AVAILABILITY_REQUIRED', '缺少可用时段 availability', 422)
     }
 
+    // 丢弃客户端可能传入的 assignments，避免绕过作业确认。
+    const { assignments: _untrustedAssignments, ...clientInput } = input
     const normalized = normalizeScheduleInput({
-      ...input,
+      ...clientInput,
       assignments,
       availability,
       now: nowIso,
@@ -192,7 +223,7 @@ export class ScheduleService {
       })
     }
 
-    const plan = generatePlan({ ...input, assignments, availability, now: nowIso })
+    const plan = generatePlan({ ...clientInput, assignments, availability, now: nowIso })
     const createdAt = nowIso
     const snapshot = {
       version: 1,
@@ -303,7 +334,9 @@ export class ScheduleService {
           item.confidence = placement.slot.confidence
           item.slotId = placement.slot.id
           item.adjusted = true
-          item.reason = `手动调整：${item.reason.replace(/^手动调整：/, '')}`
+          // D10：人工拖动/移动后的时间块默认固定，后续重排不得静默移动。
+          item.locked = true
+          item.reason = `手动调整并固定：${item.reason.replace(/^手动调整并固定：|^手动调整：/, '')}`
           break
         }
         case 'remove': {
