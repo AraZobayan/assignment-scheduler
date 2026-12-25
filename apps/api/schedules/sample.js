@@ -12,6 +12,7 @@ export const sampleScheduleInput = {
       title: '实验二',
       dueAt: '2027-02-12T15:30',
       deliverable: '实验报告与源代码',
+      status: 'confirmed',
     },
     {
       id: 'a-db',
@@ -19,6 +20,7 @@ export const sampleScheduleInput = {
       title: '课程设计',
       dueAt: '2027-02-10T23:59',
       deliverable: '设计文档',
+      status: 'confirmed',
     },
   ],
   tasks: [
