@@ -164,3 +164,52 @@ test('路由：生成、查询、锁定、重排、接受与陈旧版本冲突',
   assert.equal(missingVersion.statusCode, 400)
   assert.equal(missingVersion.json().code, 'VALIDATION_ERROR')
 })
+
+test('路由：POST /api/schedules 忽略请求体 assignments，只接受服务器已确认作业', async () => {
+  const { app, invoke } = createHarness()
+  let serverAssignments = []
+  app.get('/api/assignments', async (request, reply) => {
+    request.params = request.params ?? {}
+    return reply.send({ assignments: serverAssignments })
+  })
+  await scheduleRoutes(app, {
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+  })
+
+  const headers = { cookie: 'sid=carol' }
+  const fakeAssignments = cloneSampleInput().assignments.map(assignment => ({
+    ...assignment,
+    status: 'confirmed',
+  }))
+  const { tasks: _ignoredTasks, ...bodyWithoutTasks } = cloneSampleInput()
+
+  const denied = await invoke('POST', '/api/schedules', {
+    headers,
+    body: { ...bodyWithoutTasks, assignments: fakeAssignments },
+  })
+  assert.equal(denied.statusCode, 422)
+  assert.equal(denied.json().code, 'NO_ASSIGNMENTS')
+
+  serverAssignments = [
+    {
+      id: 'server-a',
+      course: '数据库',
+      title: '课程设计',
+      dueAt: '2027-02-10T23:59',
+      deliverable: '设计文档',
+      constraints: '',
+      status: 'confirmed',
+    },
+  ]
+  const created = await invoke('POST', '/api/schedules', {
+    headers,
+    body: { ...bodyWithoutTasks, assignments: fakeAssignments },
+  })
+  assert.equal(created.statusCode, 201, JSON.stringify(created.body))
+  const draft = created.json()
+  assert.ok(draft.estimates.length >= 1)
+  assert.ok(draft.estimates.every(estimate => estimate.assignmentId === 'server-a'))
+  assert.ok(draft.items.every(item => item.assignmentId === 'server-a'))
+  assert.ok(draft.estimates.every(estimate => estimate.source === 'rules'))
+  assert.ok(!draft.items.some(item => item.assignmentId === 'fake-unaudited'))
+})
