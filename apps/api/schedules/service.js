@@ -414,7 +414,19 @@ export class ScheduleService {
     }
 
     if (typeof this.repository.acceptWithOutbox === 'function') {
-      await this.repository.acceptWithOutbox(record, eventPayload)
+      const result = await this.repository.acceptWithOutbox(record, eventPayload)
+      // 并发下另一个请求已先成功：重新读取并判断是否同版本幂等。
+      if (result && result.applied === false) {
+        const latest = await this.repository.get(id)
+        if (latest && latest.owner === owner && latest.status === 'ACTIVE') {
+          if (body.version === latest.version) return toView(latest, latest.current)
+          throw new ScheduleError('VERSION_CONFLICT', '草稿版本已变化，请刷新后重试', 409, {
+            currentVersion: latest.version,
+            providedVersion: body.version,
+          })
+        }
+        throw new ScheduleError('VERSION_CONFLICT', '草稿状态已变化，请刷新后重试', 409)
+      }
     } else {
       await this.repository.save(record)
     }
