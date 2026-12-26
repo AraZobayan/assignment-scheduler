@@ -95,6 +95,8 @@ function findItem(items, itemId, action) {
 
 function storedInput(normalized) {
   return {
+    // 必须保存排期周，否则后续移动/重排会回退到“当前日期所在周”。
+    week: normalized.week,
     assignments: normalized.assignments.map(assignment => ({
       id: assignment.id,
       course: assignment.course,
@@ -295,6 +297,7 @@ export class ScheduleService {
     const nowIso = new Date(nowMs).toISOString()
     const normalized = normalizeScheduleInput({
       ...record.input,
+      week: record.week,
       now: nowIso,
     })
     const taskMap = new Map(normalized.tasks.map(task => [task.id, task]))
@@ -371,6 +374,7 @@ export class ScheduleService {
       })
       const plan = generatePlan({
         ...record.input,
+        week: record.week,
         now: nowIso,
         tasks: tasksForPlan,
         fixedItems: kept,

@@ -213,3 +213,28 @@ test('路由：POST /api/schedules 忽略请求体 assignments，只接受服务
   assert.ok(draft.estimates.every(estimate => estimate.source === 'rules'))
   assert.ok(!draft.items.some(item => item.assignmentId === 'fake-unaudited'))
 })
+
+test('路由：空 tasks 不会生成空排期，而是补齐所有已确认作业的规则估时', async () => {
+  const { app, invoke } = createHarness()
+  app.get('/api/assignments', async (request, reply) => {
+    request.params = request.params ?? {}
+    return reply.send({ assignments: sampleScheduleInput.assignments })
+  })
+  await scheduleRoutes(app, {
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+  })
+  const { assignments: _ignoredAssignments, ...body } = cloneSampleInput()
+
+  const response = await invoke('POST', '/api/schedules', {
+    headers: { cookie: 'sid=dave' },
+    body: { ...body, tasks: [] },
+  })
+  assert.equal(response.statusCode, 201, JSON.stringify(response.body))
+  const draft = response.json()
+  assert.ok(draft.items.length > 0)
+  assert.deepEqual(
+    [...new Set(draft.estimates.map(item => item.assignmentId))].sort(),
+    ['a-db', 'a-softeng'],
+  )
+  assert.ok(draft.estimates.every(item => item.source === 'rules'))
+})

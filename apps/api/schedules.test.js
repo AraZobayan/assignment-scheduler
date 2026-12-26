@@ -529,3 +529,140 @@ test('任务估时：缺省任务按规则拆解且估时可解释，显式任�
     error => error instanceof ScheduleError && error.code === 'VALIDATION_ERROR',
   )
 })
+
+test('排期周：提前一周排期，移动和重排仍沿用草稿保存的周', async () => {
+  const assignment = {
+    id: 'a-next-week',
+    course: '软件工程',
+    title: '下周作业',
+    dueAt: '2027-01-18T23:59',
+    deliverable: '设计文档',
+    constraints: '',
+    status: 'confirmed',
+  }
+  const service = new ScheduleService({
+    listAssignments: async () => [assignment],
+    now: () => new Date('2027-01-07T00:00:00.000Z'),
+    idFactory: () => 'sched-cross-week',
+  })
+  const draft = await service.generate('alice', {
+    week: '2027-01-14',
+    tasks: [
+      {
+        id: 't-next',
+        assignmentId: 'a-next-week',
+        title: '完成任务',
+        estimateMin: 60,
+        risk: 'normal',
+      },
+    ],
+    availability: [
+      {
+        id: 'this-week',
+        start: '2027-01-07T09:00',
+        end: '2027-01-07T11:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+      {
+        id: 'next-week-am',
+        start: '2027-01-12T09:00',
+        end: '2027-01-12T11:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+      {
+        id: 'next-week-pm',
+        start: '2027-01-14T14:00',
+        end: '2027-01-14T16:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+    ],
+    blocked: [],
+  })
+  assert.equal(draft.week, '2027-01-11')
+  assert.equal(draft.items.length, 1)
+  assert.equal(dayKey(draft.items[0].start), '2027-01-12')
+  const itemId = draft.items[0].id
+
+  // 当前日期还在 1 月 7 日所在周，但草稿属于 1 月 14 日所在周。
+  const moved = await service.patch('alice', draft.id, {
+    version: 1,
+    actions: [{ type: 'move', itemId, start: '2027-01-14T14:00' }],
+  })
+  const movedItem = moved.items.find(item => item.id === itemId)
+  assert.equal(dayKey(movedItem.start), '2027-01-14')
+  assert.equal(movedItem.locked, true)
+
+  const replanned = await service.patch('alice', draft.id, {
+    version: 2,
+    replan: true,
+  })
+  assert.equal(replanned.week, '2027-01-11')
+  assert.equal(replanned.items.find(item => item.id === itemId).start, movedItem.start)
+  assert.ok(
+    replanned.items.every(
+      item => dayKey(item.start) >= '2027-01-11' && dayKey(item.start) <= '2027-01-17',
+    ),
+  )
+
+  const accepted = await service.accept('alice', draft.id, { version: 3 })
+  assert.equal(accepted.status, 'ACTIVE')
+  assert.equal(accepted.week, '2027-01-11')
+  assert.ok(
+    accepted.items.every(
+      item => dayKey(item.start) >= '2027-01-11' && dayKey(item.start) <= '2027-01-17',
+    ),
+  )
+})
+
+test('任务覆盖：空任务列表或只提供部分作业任务时会补齐所有已确认作业', async () => {
+  const assignments = cloneSampleInput().assignments
+  const base = {
+    now: '2027-02-08T08:00',
+    week: '2027-02-08',
+    availability: cloneSampleInput().availability,
+    blocked: cloneSampleInput().blocked,
+    preferences: cloneSampleInput().preferences,
+  }
+  const assignmentIds = ['a-db', 'a-softeng']
+
+  const emptyService = new ScheduleService({
+    listAssignments: async () => assignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-empty-tasks',
+  })
+  const empty = await emptyService.generate('alice', { ...base, tasks: [] })
+  assert.ok(empty.items.length > 0)
+  assert.deepEqual(
+    [...new Set(empty.estimates.map(item => item.assignmentId))].sort(),
+    assignmentIds,
+  )
+  assert.ok(empty.estimates.every(item => item.source === 'rules'))
+
+  const partialService = new ScheduleService({
+    listAssignments: async () => assignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-partial-tasks',
+  })
+  const partial = await partialService.generate('alice', {
+    ...base,
+    tasks: [cloneSampleInput().tasks[0]],
+  })
+  assert.ok(partial.items.length > 0)
+  assert.deepEqual(
+    [...new Set(partial.estimates.map(item => item.assignmentId))].sort(),
+    assignmentIds,
+  )
+  assert.ok(
+    partial.estimates
+      .filter(item => item.assignmentId === 'a-softeng')
+      .every(item => item.source === 'rules'),
+  )
+  assert.ok(
+    partial.estimates.some(
+      item => item.assignmentId === 'a-db' && item.source === 'provided',
+    ),
+  )
+})

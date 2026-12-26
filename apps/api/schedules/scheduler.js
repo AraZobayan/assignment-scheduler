@@ -245,10 +245,37 @@ export function normalizeScheduleInput(input = {}) {
     assignmentMap.set(id, assignment)
   })
 
-  // 未显式提供任务时走规则规划端口；不再把所有作业静默按 120 分钟估算。
-  const taskInput =
-    input.tasks == null ? planTasksForAssignments(assignments) : input.tasks
-  if (!Array.isArray(taskInput)) throw validationError('tasks 必须是数组')
+  // 任务列表缺省、为空或只覆盖部分作业时，用规则规划补齐未覆盖的已确认作业，
+  // 保证空任务列表不会产出空排期，也不会静默遗漏某份已确认作业。
+  let taskInput
+  if (input.tasks == null || (Array.isArray(input.tasks) && input.tasks.length === 0)) {
+    taskInput = planTasksForAssignments(assignments)
+  } else if (!Array.isArray(input.tasks)) {
+    throw validationError('tasks 必须是数组')
+  } else {
+    taskInput = [...input.tasks]
+    const referenced = new Set(
+      input.tasks.map(raw => String(raw?.assignmentId ?? '').trim()).filter(Boolean),
+    )
+    const missing = assignments.filter(assignment => !referenced.has(assignment.id))
+    if (missing.length > 0) {
+      const usedIds = new Set(
+        input.tasks
+          .map(raw => (raw?.id == null ? '' : String(raw.id).trim()))
+          .filter(Boolean),
+      )
+      for (const generated of planTasksForAssignments(missing)) {
+        let suffix = 1
+        let id = generated.id
+        while (usedIds.has(id)) {
+          suffix += 1
+          id = `${generated.id}-${suffix}`
+        }
+        usedIds.add(id)
+        taskInput.push({ ...generated, id })
+      }
+    }
+  }
 
   const tasks = []
   const taskIds = new Set()
@@ -298,6 +325,17 @@ export function normalizeScheduleInput(input = {}) {
     })
     taskIds.add(id)
   })
+
+  // 防御性校验：任何已确认作业都不能被任务列表遗漏。
+  const coveredAssignments = new Set(tasks.map(task => task.assignmentId))
+  const uncoveredAssignments = assignments.filter(
+    assignment => !coveredAssignments.has(assignment.id),
+  )
+  if (uncoveredAssignments.length > 0) {
+    throw validationError('每份已确认作业都必须至少有一个任务', {
+      assignmentIds: uncoveredAssignments.map(assignment => assignment.id),
+    })
+  }
 
   if (input.availability != null && !Array.isArray(input.availability)) {
     throw validationError('availability 必须是数组')
