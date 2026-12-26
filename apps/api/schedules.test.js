@@ -414,11 +414,6 @@ test('草稿：手动移动后自动锁定，重排不会回到原时间', async
 })
 
 test('草稿：请求体里的未入库作业不能绕过确认，只使用服务端已确认作业', async () => {
-  const service = new ScheduleService({
-    listAssignments: confirmedSampleAssignments,
-    now: () => new Date('2027-02-08T00:00:00.000Z'),
-    idFactory: () => 'sched-reject-assignments',
-  })
   const input = cloneSampleInput()
   const fakeAssignment = {
     ...input.assignments[0],
