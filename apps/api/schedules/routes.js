@@ -46,11 +46,25 @@ export async function scheduleRoutes(app, options = {}) {
   const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : defaultOwnerOf
   const inject = options.inject ?? ((injectOptions) => app.inject(injectOptions))
 
-  async function resolveAssignments(request, body, owner) {
-    if (Array.isArray(body.assignments)) return body.assignments
+  function confirmedAssignments(value) {
+    const list = Array.isArray(value)
+      ? value
+      : Array.isArray(value?.assignments)
+        ? value.assignments
+        : []
+    return list.filter(
+      assignment =>
+        assignment &&
+        typeof assignment === 'object' &&
+        assignment.status === 'confirmed',
+    )
+  }
+
+  // 作业只能来自服务端可信来源（已注入的读取函数或 GET /api/assignments），
+  // 绝不读取请求体里的 assignments，避免绕过导入确认流程。
+  async function resolveAssignments(request, owner) {
     if (typeof options.listAssignments === 'function') {
-      const result = await options.listAssignments(owner, request)
-      return Array.isArray(result) ? result : (result?.assignments ?? [])
+      return confirmedAssignments(await options.listAssignments(owner, request))
     }
     // Fastify 的 inject 支持在已就绪的实例上调用其它路由，只转发身份相关请求头。
     const headers = {}
@@ -72,7 +86,7 @@ export async function scheduleRoutes(app, options = {}) {
     } catch {
       throw new ScheduleError('ASSIGNMENTS_UNAVAILABLE', '作业接口返回了无效数据', 502)
     }
-    return payload.assignments ?? []
+    return confirmedAssignments(payload.assignments ?? [])
   }
 
   async function resolveAvailability(request, body, owner) {
@@ -90,9 +104,15 @@ export async function scheduleRoutes(app, options = {}) {
           ? request.body
           : {}
       const owner = ownerOf(request)
-      const assignments = await resolveAssignments(request, body, owner)
-      const availability = await resolveAvailability(request, body, owner)
-      const schedule = await service.generate(owner, { ...body, assignments, availability })
+      const assignments = await resolveAssignments(request, owner)
+      // 显式丢弃客户端提交的 assignments，只使用服务端确认过的数据。
+      const { assignments: _untrustedAssignments, ...clientInput } = body
+      const availability = await resolveAvailability(request, clientInput, owner)
+      const schedule = await service.generate(
+        owner,
+        { ...clientInput, availability },
+        { assignments },
+      )
       return reply.code(201).send(schedule)
     } catch (error) {
       return sendError(app, reply, error)
