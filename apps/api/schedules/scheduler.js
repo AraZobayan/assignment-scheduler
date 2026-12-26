@@ -435,7 +435,7 @@ function mergeAvailability(slots) {
   for (const slot of sorted) {
     const last = merged[merged.length - 1]
     if (last && slot.startMs < last.endMs) {
-      last.endMs = Math.max(last.endMs, slot.endMs)
+      last.endMs = Math.max(slot.endMs > last.endMs ? slot.endMs : last.endMs, last.endMs)
       if (CONFIDENCE_RANK[slot.confidence] < CONFIDENCE_RANK[last.confidence]) {
         last.confidence = slot.confidence
       }
