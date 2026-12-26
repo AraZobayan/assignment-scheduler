@@ -69,10 +69,6 @@ function rowToRecord(row) {
   }
 }
 
-/**
- * 持久化仓库：接口与 MemoryScheduleRepository 对齐（get / findByOwnerWeek / save），
- * 额外提供 acceptWithOutbox，把“接受草稿”和“写 Outbox 事件”放在同一事务里。
- */
 export class PgScheduleRepository {
   constructor(store) {
     this.store = store
@@ -127,7 +123,8 @@ export class PgScheduleRepository {
 
   /**
    * 接受草稿 + 写 outbox 事件，同一事务。
-   * eventPayload 由 service 组装，含 scheduleId/owner/week/version/acceptedAt/items。
+   * 使用 status='DRAFT' AND version=$version 条件保证并发只有一次成功。
+   * 返回 { applied: true, record } 或 { applied: false }。
    */
   async acceptWithOutbox(record, eventPayload) {
     const client = this.store.databaseUrl ? await this.db.connect() : this.db
@@ -137,17 +134,24 @@ export class PgScheduleRepository {
     }
     try {
       await run('BEGIN', [])
-      await run(
-        `UPDATE schedules SET status = $1, version = $2, updated_at = $3, accepted_at = $4
-         WHERE id = $5`,
-        [record.status, record.version, record.updatedAt, record.acceptedAt, record.id],
+      const updated = await run(
+        `UPDATE schedules
+         SET status = $1, updated_at = $2, accepted_at = $3
+         WHERE id = $4 AND status = 'DRAFT' AND version = $5
+         RETURNING id`,
+        [record.status, record.updatedAt, record.acceptedAt, record.id, record.version],
       )
+      if (!updated.rows || updated.rows.length === 0) {
+        await run('ROLLBACK', [])
+        return { applied: false }
+      }
       await run(
         `INSERT INTO outbox (aggregate_id, event_type, payload)
          VALUES ($1, $2, $3)`,
         [record.id, 'schedule.accepted', JSON.stringify(eventPayload)],
       )
       await run('COMMIT', [])
+      return { applied: true, record }
     } catch (error) {
       try {
         await run('ROLLBACK', [])
@@ -158,6 +162,5 @@ export class PgScheduleRepository {
     } finally {
       if (this.store.databaseUrl && typeof client.release === 'function') client.release()
     }
-    return record
   }
 }
