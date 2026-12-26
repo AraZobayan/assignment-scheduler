@@ -16,6 +16,8 @@ function ms(value) {
   return parseInstant(value).getTime()
 }
 
+const confirmedSampleAssignments = async () => cloneSampleInput().assignments
+
 function assertNoOverlap(items) {
   const sorted = [...items].sort((a, b) => ms(a.start) - ms(b.start))
   for (let i = 1; i < sorted.length; i += 1) {
@@ -110,6 +112,7 @@ test('草稿：版本递增、锁定块在重排后保留、旧版本可读', as
   const repository = new MemoryScheduleRepository()
   const service = new ScheduleService({
     repository,
+    listAssignments: confirmedSampleAssignments,
     now: () => new Date(clock),
     idFactory: () => 'sched-test',
   })
@@ -154,6 +157,7 @@ test('草稿：陈旧版本冲突、接受幂等且只改状态、接受后不�
   const repository = new MemoryScheduleRepository()
   const service = new ScheduleService({
     repository,
+    listAssignments: confirmedSampleAssignments,
     now: () => new Date('2027-02-08T00:00:00.000Z'),
     idFactory: () => 'sched-accept',
   })
@@ -207,6 +211,7 @@ test('草稿：陈旧版本冲突、接受幂等且只改状态、接受后不�
 
 test('草稿：移动校验冲突并只重算缺口，删除后工时回到缺口', async () => {
   const service = new ScheduleService({
+    listAssignments: confirmedSampleAssignments,
     now: () => new Date('2027-02-08T00:00:00.000Z'),
     idFactory: () => 'sched-move',
   })
@@ -256,6 +261,7 @@ test('草稿：移动校验冲突并只重算缺口，删除后工时回到缺�
 
 test('草稿：只重算指定日期时保留其它日期的时间块', async () => {
   const service = new ScheduleService({
+    listAssignments: confirmedSampleAssignments,
     now: () => new Date('2027-02-08T00:00:00.000Z'),
     idFactory: () => 'sched-day',
   })
@@ -272,4 +278,391 @@ test('草稿：只重算指定日期时保留其它日期的时间块', async ()
   assert.equal(reportAfter.start, reportBefore.start)
   assert.equal(reportAfter.end, reportBefore.end)
   assert.equal(patched.week, '2027-02-08')
+})
+
+test('排期周：只使用所选周内时段，周外的 scopeDays/移动/固定块均被拒绝', async () => {
+  const input = {
+    now: '2027-01-04T08:00',
+    week: '2027-01-04',
+    assignments: [
+      {
+        id: 'a1',
+        course: '课程',
+        title: '设计作业',
+        dueAt: '2027-01-25T23:59',
+        deliverable: '设计文档',
+        constraints: '',
+      },
+    ],
+    tasks: [
+      { id: 't1', assignmentId: 'a1', title: '任务', estimateMin: 60, risk: 'normal' },
+    ],
+    availability: [
+      {
+        id: 'inside',
+        start: '2027-01-04T09:00',
+        end: '2027-01-04T11:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+      {
+        id: 'outside',
+        start: '2027-01-21T09:00',
+        end: '2027-01-21T11:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+    ],
+    blocked: [],
+  }
+  const normalized = normalizeScheduleInput({ ...input, week: '2027-01-07' })
+  assert.equal(normalized.week, '2027-01-04')
+  assert.equal(new Date(normalized.weekStartMs).toISOString(), '2027-01-03T16:00:00.000Z')
+  assert.equal(new Date(normalized.weekEndMs).toISOString(), '2027-01-10T16:00:00.000Z')
+
+  const plan = generatePlan(input)
+  assert.ok(plan.items.length > 0)
+  assert.ok(plan.items.every(item => dayKey(item.start) === '2027-01-04'))
+  assert.ok(plan.items.every(item => dayKey(item.end) === '2027-01-04'))
+
+  assert.throws(
+    () => normalizeScheduleInput({ ...input, scopeDays: ['2027-01-21'] }),
+    error =>
+      error instanceof ScheduleError &&
+      error.code === 'OUTSIDE_WEEK' &&
+      error.statusCode === 422,
+  )
+
+  assert.throws(
+    () =>
+      generatePlan({
+        ...input,
+        fixedItems: [
+          {
+            id: 'fixed-outside',
+            taskId: 't1',
+            start: '2027-01-21T09:00',
+            end: '2027-01-21T10:00',
+            locked: true,
+          },
+        ],
+      }),
+    error => error instanceof ScheduleError && error.code === 'FIXED_ITEM_OUTSIDE_WEEK',
+  )
+
+  const service = new ScheduleService({
+    listAssignments: confirmedSampleAssignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-week',
+  })
+  const draft = await service.generate('alice', cloneSampleInput())
+  const codeItem = draft.items.find(item => item.taskId === 't-b-code')
+  assert.ok(codeItem)
+  await assert.rejects(
+    () =>
+      service.patch('alice', draft.id, {
+        version: 1,
+        actions: [
+          {
+            type: 'move',
+            itemId: codeItem.id,
+            start: '2027-02-15T09:00',
+          },
+        ],
+      }),
+    error =>
+      error instanceof ScheduleError &&
+      error.code === 'OUTSIDE_WEEK' &&
+      error.statusCode === 422,
+  )
+})
+
+test('草稿：手动移动后自动锁定，重排不会回到原时间', async () => {
+  const service = new ScheduleService({
+    listAssignments: confirmedSampleAssignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-auto-lock',
+  })
+  const draft = await service.generate('alice', cloneSampleInput())
+  const codeItem = draft.items.find(item => item.taskId === 't-b-code')
+  assert.ok(codeItem)
+
+  const moved = await service.patch('alice', draft.id, {
+    version: 1,
+    actions: [
+      {
+        type: 'move',
+        itemId: codeItem.id,
+        start: '2027-02-08T15:12',
+      },
+    ],
+  })
+  const movedItem = moved.items.find(item => item.id === codeItem.id)
+  assert.equal(movedItem.adjusted, true)
+  assert.equal(movedItem.locked, true)
+  assert.match(movedItem.reason, /^手动调整并固定：/)
+
+  const replanned = await service.patch('alice', draft.id, {
+    version: 2,
+    replan: true,
+  })
+  const after = replanned.items.find(item => item.id === codeItem.id)
+  assert.ok(after)
+  assert.equal(after.start, movedItem.start)
+  assert.equal(after.end, movedItem.end)
+  assert.equal(after.locked, true)
+})
+
+test('草稿：请求体里的未入库作业不能绕过确认，只使用服务端已确认作业', async () => {
+  const input = cloneSampleInput()
+  const fakeAssignment = {
+    ...input.assignments[0],
+    id: 'fake-unaudited',
+    title: '未入库的假作业',
+    status: 'confirmed',
+  }
+
+  const noSource = new ScheduleService({
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-no-source',
+  })
+  await assert.rejects(
+    () => noSource.generate('alice', input),
+    error => error instanceof ScheduleError && error.code === 'ASSIGNMENTS_UNAVAILABLE',
+  )
+
+  const onlyUnconfirmed = new ScheduleService({
+    listAssignments: async () => [{ ...fakeAssignment, status: 'pending' }],
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-unconfirmed',
+  })
+  await assert.rejects(
+    () => onlyUnconfirmed.generate('alice', input),
+    error => error instanceof ScheduleError && error.code === 'NO_ASSIGNMENTS',
+  )
+
+  const serverAssignment = {
+    id: 'server-a',
+    course: '数据库',
+    title: '课程设计',
+    dueAt: '2027-02-10T23:59',
+    deliverable: '设计文档',
+    constraints: '',
+    status: 'confirmed',
+  }
+  const service = new ScheduleService({
+    listAssignments: async () => [serverAssignment],
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-trusted',
+  })
+  const { tasks: _ignoredTasks, assignments: _fakeAssignments, ...base } = input
+  const draft = await service.generate('alice', {
+    ...base,
+    assignments: [fakeAssignment],
+  })
+  assert.ok(draft.estimates.length >= 1)
+  assert.ok(draft.estimates.every(item => item.assignmentId === 'server-a'))
+  assert.ok(draft.items.every(item => item.assignmentId === 'server-a'))
+  assert.ok(!draft.items.some(item => item.assignmentId === 'fake-unaudited'))
+  assert.ok(draft.estimates.every(item => item.source === 'rules' && item.basis.includes('规则估算')))
+})
+
+test('任务估时：缺省任务按规则拆解且估时可解释，显式任务必须提供 estimateMin', async () => {
+  const assignments = [
+    {
+      id: 'a-lab',
+      course: '软件工程',
+      title: '实验二',
+      dueAt: '2027-02-12T15:30',
+      deliverable: '实验报告与源代码',
+      constraints: '',
+      status: 'confirmed',
+    },
+    {
+      id: 'a-exercise',
+      course: '数学',
+      title: '习题册',
+      dueAt: '2027-02-12T23:59',
+      deliverable: '完成 30 道习题',
+      constraints: '',
+      status: 'confirmed',
+    },
+  ]
+  const service = new ScheduleService({
+    listAssignments: async () => assignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-estimate',
+  })
+  const input = cloneSampleInput()
+  const draft = await service.generate('alice', {
+    now: input.now,
+    week: input.week,
+    availability: input.availability,
+    blocked: input.blocked,
+    preferences: input.preferences,
+  })
+  const totals = new Map()
+  for (const estimate of draft.estimates) {
+    assert.equal(estimate.source, 'rules')
+    assert.ok(estimate.basis.includes('规则估算'))
+    totals.set(
+      estimate.assignmentId,
+      (totals.get(estimate.assignmentId) ?? 0) + estimate.estimateMin,
+    )
+  }
+  assert.notEqual(totals.get('a-lab'), 120)
+  assert.notEqual(totals.get('a-exercise'), 120)
+  assert.notEqual(totals.get('a-lab'), totals.get('a-exercise'))
+
+  assert.throws(
+    () =>
+      normalizeScheduleInput({
+        ...cloneSampleInput(),
+        tasks: [
+          {
+            id: 'missing-estimate',
+            assignmentId: 'a-softeng',
+            title: '没有估时的任务',
+          },
+        ],
+      }),
+    error => error instanceof ScheduleError && error.code === 'VALIDATION_ERROR',
+  )
+})
+
+test('排期周：提前一周排期，移动和重排仍沿用草稿保存的周', async () => {
+  const assignment = {
+    id: 'a-next-week',
+    course: '软件工程',
+    title: '下周作业',
+    dueAt: '2027-01-18T23:59',
+    deliverable: '设计文档',
+    constraints: '',
+    status: 'confirmed',
+  }
+  const service = new ScheduleService({
+    listAssignments: async () => [assignment],
+    now: () => new Date('2027-01-07T00:00:00.000Z'),
+    idFactory: () => 'sched-cross-week',
+  })
+  const draft = await service.generate('alice', {
+    week: '2027-01-14',
+    tasks: [
+      {
+        id: 't-next',
+        assignmentId: 'a-next-week',
+        title: '完成任务',
+        estimateMin: 60,
+        risk: 'normal',
+      },
+    ],
+    availability: [
+      {
+        id: 'this-week',
+        start: '2027-01-07T09:00',
+        end: '2027-01-07T11:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+      {
+        id: 'next-week-am',
+        start: '2027-01-12T09:00',
+        end: '2027-01-12T11:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+      {
+        id: 'next-week-pm',
+        start: '2027-01-14T14:00',
+        end: '2027-01-14T16:00',
+        confidence: 'confirmed',
+        kind: 'block',
+      },
+    ],
+    blocked: [],
+  })
+  assert.equal(draft.week, '2027-01-11')
+  assert.equal(draft.items.length, 1)
+  assert.equal(dayKey(draft.items[0].start), '2027-01-12')
+  const itemId = draft.items[0].id
+
+  // 当前日期还在 1 月 7 日所在周，但草稿属于 1 月 14 日所在周。
+  const moved = await service.patch('alice', draft.id, {
+    version: 1,
+    actions: [{ type: 'move', itemId, start: '2027-01-14T14:00' }],
+  })
+  const movedItem = moved.items.find(item => item.id === itemId)
+  assert.equal(dayKey(movedItem.start), '2027-01-14')
+  assert.equal(movedItem.locked, true)
+
+  const replanned = await service.patch('alice', draft.id, {
+    version: 2,
+    replan: true,
+  })
+  assert.equal(replanned.week, '2027-01-11')
+  assert.equal(replanned.items.find(item => item.id === itemId).start, movedItem.start)
+  assert.ok(
+    replanned.items.every(
+      item => dayKey(item.start) >= '2027-01-11' && dayKey(item.start) <= '2027-01-17',
+    ),
+  )
+
+  const accepted = await service.accept('alice', draft.id, { version: 3 })
+  assert.equal(accepted.status, 'ACTIVE')
+  assert.equal(accepted.week, '2027-01-11')
+  assert.ok(
+    accepted.items.every(
+      item => dayKey(item.start) >= '2027-01-11' && dayKey(item.start) <= '2027-01-17',
+    ),
+  )
+})
+
+test('任务覆盖：空任务列表或只提供部分作业任务时会补齐所有已确认作业', async () => {
+  const assignments = cloneSampleInput().assignments
+  const base = {
+    now: '2027-02-08T08:00',
+    week: '2027-02-08',
+    availability: cloneSampleInput().availability,
+    blocked: cloneSampleInput().blocked,
+    preferences: cloneSampleInput().preferences,
+  }
+  const assignmentIds = ['a-db', 'a-softeng']
+
+  const emptyService = new ScheduleService({
+    listAssignments: async () => assignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-empty-tasks',
+  })
+  const empty = await emptyService.generate('alice', { ...base, tasks: [] })
+  assert.ok(empty.items.length > 0)
+  assert.deepEqual(
+    [...new Set(empty.estimates.map(item => item.assignmentId))].sort(),
+    assignmentIds,
+  )
+  assert.ok(empty.estimates.every(item => item.source === 'rules'))
+
+  const partialService = new ScheduleService({
+    listAssignments: async () => assignments,
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    idFactory: () => 'sched-partial-tasks',
+  })
+  const partial = await partialService.generate('alice', {
+    ...base,
+    tasks: [cloneSampleInput().tasks[0]],
+  })
+  assert.ok(partial.items.length > 0)
+  assert.deepEqual(
+    [...new Set(partial.estimates.map(item => item.assignmentId))].sort(),
+    assignmentIds,
+  )
+  assert.ok(
+    partial.estimates
+      .filter(item => item.assignmentId === 'a-softeng')
+      .every(item => item.source === 'rules'),
+  )
+  assert.ok(
+    partial.estimates.some(
+      item => item.assignmentId === 'a-db' && item.source === 'provided',
+    ),
+  )
 })

@@ -1,3 +1,5 @@
+import { planTasksForAssignments } from './planner.js'
+
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
 const DAY_MS = 24 * HOUR_MS
@@ -126,6 +128,13 @@ function dayStartMs(day) {
   return Date.UTC(y, mo - 1, d) - BEIJING_OFFSET_MS
 }
 
+/** 排期周（北京时间周一 00:00 至下周一 00:00）的起止时刻。 */
+export function weekBounds(value, nowMs) {
+  const week = normalizeWeek(value, nowMs)
+  const startMs = dayStartMs(week)
+  return { week, startMs, endMs: startMs + 7 * DAY_MS }
+}
+
 function mergeRanges(ranges) {
   const sorted = [...ranges].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
   const merged = []
@@ -236,17 +245,37 @@ export function normalizeScheduleInput(input = {}) {
     assignmentMap.set(id, assignment)
   })
 
-  const taskInput =
-    input.tasks == null
-      ? assignments.map(assignment => ({
-          id: `task-${assignment.id}`,
-          assignmentId: assignment.id,
-          title: assignment.title,
-          estimateMin: 120,
-          risk: 'normal',
-        }))
-      : input.tasks
-  if (!Array.isArray(taskInput)) throw validationError('tasks 必须是数组')
+  // 任务列表缺省、为空或只覆盖部分作业时，用规则规划补齐未覆盖的已确认作业，
+  // 保证空任务列表不会产出空排期，也不会静默遗漏某份已确认作业。
+  let taskInput
+  if (input.tasks == null || (Array.isArray(input.tasks) && input.tasks.length === 0)) {
+    taskInput = planTasksForAssignments(assignments)
+  } else if (!Array.isArray(input.tasks)) {
+    throw validationError('tasks 必须是数组')
+  } else {
+    taskInput = [...input.tasks]
+    const referenced = new Set(
+      input.tasks.map(raw => String(raw?.assignmentId ?? '').trim()).filter(Boolean),
+    )
+    const missing = assignments.filter(assignment => !referenced.has(assignment.id))
+    if (missing.length > 0) {
+      const usedIds = new Set(
+        input.tasks
+          .map(raw => (raw?.id == null ? '' : String(raw.id).trim()))
+          .filter(Boolean),
+      )
+      for (const generated of planTasksForAssignments(missing)) {
+        let suffix = 1
+        let id = generated.id
+        while (usedIds.has(id)) {
+          suffix += 1
+          id = `${generated.id}-${suffix}`
+        }
+        usedIds.add(id)
+        taskInput.push({ ...generated, id })
+      }
+    }
+  }
 
   const tasks = []
   const taskIds = new Set()
@@ -260,7 +289,7 @@ export function normalizeScheduleInput(input = {}) {
     if (!assignment) {
       throw validationError(`tasks[${index}] 引用了不存在的作业：${raw.assignmentId}`)
     }
-    const estimateMin = raw.estimateMin ?? 120
+    const estimateMin = raw.estimateMin
     if (!Number.isInteger(estimateMin) || estimateMin < 5 || estimateMin > 480) {
       throw validationError('任务估时需为 5–480 分钟的整数', { taskId: id })
     }
@@ -274,6 +303,14 @@ export function normalizeScheduleInput(input = {}) {
     }
     const risk = raw.risk ?? 'normal'
     if (!RISK_VALUES.has(risk)) throw validationError(`未知的任务风险等级：${risk}`)
+    const estimateSource =
+      raw.estimateSource == null
+        ? 'provided'
+        : String(raw.estimateSource).trim().slice(0, 40) || 'provided'
+    const estimateBasis =
+      raw.estimateBasis == null
+        ? '调用方提供估时'
+        : String(raw.estimateBasis).trim().slice(0, 500)
     tasks.push({
       id,
       assignmentId: assignment.id,
@@ -283,9 +320,22 @@ export function normalizeScheduleInput(input = {}) {
       estimateMin,
       remainingMin,
       risk,
+      estimateSource,
+      estimateBasis,
     })
     taskIds.add(id)
   })
+
+  // 防御性校验：任何已确认作业都不能被任务列表遗漏。
+  const coveredAssignments = new Set(tasks.map(task => task.assignmentId))
+  const uncoveredAssignments = assignments.filter(
+    assignment => !coveredAssignments.has(assignment.id),
+  )
+  if (uncoveredAssignments.length > 0) {
+    throw validationError('每份已确认作业都必须至少有一个任务', {
+      assignmentIds: uncoveredAssignments.map(assignment => assignment.id),
+    })
+  }
 
   if (input.availability != null && !Array.isArray(input.availability)) {
     throw validationError('availability 必须是数组')
@@ -346,21 +396,29 @@ export function normalizeScheduleInput(input = {}) {
     scopeDays = [...new Set(input.scopeDays.map((day, index) => normalizeDay(day, `scopeDays[${index}]`)))]
   }
 
-  let week
-  if (input.week != null) {
-    week = normalizeWeek(input.week, nowMs)
-  } else {
-    // week 默认取当前北京时间所在周的周一。
-    const [y, mo, d] = dayKey(nowMs).split('-').map(Number)
-    const date = new Date(Date.UTC(y, mo - 1, d))
-    date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7))
-    week = date.toISOString().slice(0, 10)
+  // week 默认取当前北京时间所在周的周一；所有排期时间块必须落在该周内。
+  const week = normalizeWeek(input.week, nowMs)
+  const window = weekBounds(week)
+  if (scopeDays) {
+    for (const day of scopeDays) {
+      const startMs = dayStartMs(day)
+      if (startMs < window.startMs || startMs + DAY_MS > window.endMs) {
+        throw new ScheduleError('OUTSIDE_WEEK', 'scopeDays 必须位于所选排期周内', 422, {
+          week,
+          day,
+          weekStart: new Date(window.startMs).toISOString(),
+          weekEnd: new Date(window.endMs).toISOString(),
+        })
+      }
+    }
   }
 
   return {
     nowMs,
     nowIso: now.toISOString(),
     week,
+    weekStartMs: window.startMs,
+    weekEndMs: window.endMs,
     preferences,
     assignments,
     tasks,
@@ -377,7 +435,7 @@ function mergeAvailability(slots) {
   for (const slot of sorted) {
     const last = merged[merged.length - 1]
     if (last && slot.startMs < last.endMs) {
-      last.endMs = Math.max(last.endMs, slot.endMs)
+      last.endMs = Math.max(slot.endMs > last.endMs ? slot.endMs : last.endMs, last.endMs)
       if (CONFIDENCE_RANK[slot.confidence] < CONFIDENCE_RANK[last.confidence]) {
         last.confidence = slot.confidence
       }
@@ -388,6 +446,16 @@ function mergeAvailability(slots) {
     }
   }
   return merged
+}
+
+function clipRangesToWindow(ranges, startMs, endMs) {
+  const out = []
+  for (const range of ranges) {
+    const clippedStart = Math.max(range.startMs, startMs)
+    const clippedEnd = Math.min(range.endMs, endMs)
+    if (clippedEnd > clippedStart) out.push({ ...range, startMs: clippedStart, endMs: clippedEnd })
+  }
+  return out
 }
 
 function clipRangesToDays(ranges, days) {
@@ -421,6 +489,11 @@ export function buildFreeIntervals(normalized, options = {}) {
   for (const slot of mergeAvailability(normalized.availability)) {
     pieces.push(...subtractRanges([slot], cuts))
   }
+  const weekStartMs =
+    normalized.weekStartMs ?? weekBounds(normalized.week).startMs
+  const weekEndMs =
+    normalized.weekEndMs ?? weekStartMs + 7 * DAY_MS
+  pieces = clipRangesToWindow(pieces, weekStartMs, weekEndMs)
   if (scopeDays) pieces = clipRangesToDays(pieces, scopeDays)
   if (clipPast && nowMs != null) {
     pieces = pieces
@@ -472,6 +545,18 @@ function normalizeFixedItems(raw, normalized, defaultLocked) {
         409,
         { itemId: item.id ?? null, minutes },
       )
+    }
+    const weekStartMs =
+      normalized.weekStartMs ?? weekBounds(normalized.week).startMs
+    const weekEndMs =
+      normalized.weekEndMs ?? weekStartMs + 7 * DAY_MS
+    if (start.getTime() < weekStartMs || end.getTime() > weekEndMs) {
+      throw new ScheduleError('FIXED_ITEM_OUTSIDE_WEEK', '固定时间块必须位于所选排期周内', 409, {
+        itemId: item.id ?? null,
+        week: normalized.week,
+        weekStart: new Date(weekStartMs).toISOString(),
+        weekEnd: new Date(weekEndMs).toISOString(),
+      })
     }
     if (end.getTime() > task.dueAtMs) {
       throw new ScheduleError('FIXED_ITEM_AFTER_DUE', '固定时间块晚于任务截止时间', 409, {
@@ -808,6 +893,22 @@ export function validatePlacement({ normalized, task, item, startMs, endMs, item
     throw new ScheduleError('PAST_TIME', '不能把时间块移动到过去', 422, {
       now: new Date(nowMs).toISOString(),
     })
+  }
+  const weekStartMs =
+    normalized.weekStartMs ?? weekBounds(normalized.week).startMs
+  const weekEndMs =
+    normalized.weekEndMs ?? weekStartMs + 7 * DAY_MS
+  if (startMs < weekStartMs || endMs > weekEndMs) {
+    throw new ScheduleError(
+      'OUTSIDE_WEEK',
+      '时间块必须位于所选排期周内（北京时间周一 00:00 至下周一 00:00）',
+      422,
+      {
+        week: normalized.week,
+        weekStart: new Date(weekStartMs).toISOString(),
+        weekEnd: new Date(weekEndMs).toISOString(),
+      },
+    )
   }
   if (endMs > task.dueAtMs) {
     throw new ScheduleError('AFTER_DUE', '时间块不能晚于任务截止时间', 422, {
