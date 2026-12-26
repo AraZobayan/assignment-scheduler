@@ -34,42 +34,22 @@ function sendError(app, reply, error) {
 
 export async function scheduleRoutes(app, options = {}) {
   let service = options.scheduleService
+
   if (!service) {
-    let storePromise
-    const getRepo = () => {
-      if (options.scheduleRepository) return options.scheduleRepository
-      storePromise ??= openScheduleStore({
+    let repository = options.scheduleRepository
+    if (!repository) {
+      // 在插件初始化阶段同步 await 打开数据库并注册 onClose，避免请求阶段 addHook 报错。
+      const store = await openScheduleStore({
         databaseUrl: options.databaseUrl,
         directory: options.scheduleDirectory ?? options.directory,
       })
-        .then(store => {
-          app.addHook('onClose', async () => {
-            await store.close()
-          })
-          return new PgScheduleRepository(store)
-        })
-        .catch(error => {
-          storePromise = undefined
-          throw error
-        })
-      return storePromise
-    }
-    const lazyRepo = {
-      async get(id) {
-        return (await getRepo()).get(id)
-      },
-      async findByOwnerWeek(owner, week) {
-        return (await getRepo()).findByOwnerWeek(owner, week)
-      },
-      async save(record) {
-        return (await getRepo()).save(record)
-      },
-      async acceptWithOutbox(record, payload) {
-        return (await getRepo()).acceptWithOutbox(record, payload)
-      },
+      app.addHook('onClose', async () => {
+        await store.close()
+      })
+      repository = new PgScheduleRepository(store)
     }
     service = new ScheduleService({
-      repository: lazyRepo,
+      repository,
       listAssignments: options.listAssignments,
       getAvailability: options.getAvailability,
       now: options.now,
