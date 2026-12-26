@@ -12,7 +12,7 @@
     "dev:worker": "node apps/worker/main.js",
     "queue:probe": "node apps/worker/probe.js",
     "build": "tsc --noEmit -p apps/web && vite build apps/web",
-    "test": "node --test apps/api/*.test.js"
+    "test": "node --test --test-isolation=none apps/api/*.test.js apps/worker/*.test.js"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",

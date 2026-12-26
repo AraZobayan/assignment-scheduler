@@ -1,20 +1,10 @@
-import { createHash } from 'node:crypto'
 import { ScheduleError } from './scheduler.js'
 import { ScheduleService } from './service.js'
-import { openScheduleStore, PgScheduleRepository } from './repository.js'
-
-function defaultOwnerOf(request) {
-  if (request.owner !== undefined && request.owner !== null && request.owner !== '') {
-    return String(request.owner)
-  }
-  const cookie = request.headers?.cookie
-  if (cookie) {
-    const ownerCookie = cookie.match(/(?:^|;\s*)scheduler_owner=([^;]+)/)?.[1]
-    if (ownerCookie) return ownerCookie
-    return `cookie:${createHash('sha256').update(cookie).digest('hex').slice(0, 24)}`
-  }
-  return 'anonymous'
-}
+import { ownerFromRequest, isUuid } from '../identity.js'
+import { openDatabase } from '../database.js'
+import { ReminderService } from '../reminders/service.js'
+import { reminderRoutes } from '../reminders/routes.js'
+import { PgScheduleRepository } from './repository.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -34,19 +24,21 @@ function sendError(app, reply, error) {
 
 export async function scheduleRoutes(app, options = {}) {
   let service = options.scheduleService
+  let database = options.database
 
   if (!service) {
     let repository = options.scheduleRepository
     if (!repository) {
-      // 在插件初始化阶段同步 await 打开数据库并注册 onClose，避免请求阶段 addHook 报错。
-      const store = await openScheduleStore({
-        databaseUrl: options.databaseUrl,
-        directory: options.scheduleDirectory ?? options.directory,
-      })
-      app.addHook('onClose', async () => {
-        await store.close()
-      })
-      repository = new PgScheduleRepository(store)
+      if (!database) {
+        database = await openDatabase({
+          databaseUrl: options.databaseUrl,
+          directory: options.scheduleDirectory ?? options.directory,
+        })
+        if (typeof app.addHook === 'function') {
+          app.addHook('onClose', async () => database.close())
+        }
+      }
+      repository = new PgScheduleRepository(database)
     }
     service = new ScheduleService({
       repository,
@@ -56,7 +48,7 @@ export async function scheduleRoutes(app, options = {}) {
     })
   }
 
-  const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : defaultOwnerOf
+  const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : ownerFromRequest
   const inject = options.inject ?? (injectOptions => app.inject(injectOptions))
 
   function confirmedAssignments(value) {
@@ -134,6 +126,9 @@ export async function scheduleRoutes(app, options = {}) {
   app.get('/api/schedules/:id', async (request, reply) => {
     try {
       const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
       const version = request.query?.version
       return reply.send(await service.get(owner, request.params.id, { version }))
     } catch (error) {
@@ -144,6 +139,9 @@ export async function scheduleRoutes(app, options = {}) {
   app.patch('/api/schedules/:id', async (request, reply) => {
     try {
       const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
           ? request.body
@@ -157,6 +155,9 @@ export async function scheduleRoutes(app, options = {}) {
   app.post('/api/schedules/:id/accept', async (request, reply) => {
     try {
       const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
           ? request.body
@@ -166,4 +167,11 @@ export async function scheduleRoutes(app, options = {}) {
       return sendError(app, reply, error)
     }
   })
+
+  const reminderService =
+    options.reminderService ??
+    (database ? new ReminderService({ database, now: options.now }) : null)
+  if (reminderService) {
+    await reminderRoutes(app, { service: reminderService, ownerOf })
+  }
 }

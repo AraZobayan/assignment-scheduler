@@ -1,0 +1,161 @@
+# PR #2 审查问题修复说明
+
+对应分支：`fix/pr-2-review`（基于 PR #2 head `0c1335f`，并合入当时的 `main` / PR #3 `78d60a5`，保留排期周范围、规则估时、手动移动自动锁定等服务端修复）。
+
+## 一、问题 1：并发编辑把已生效计划覆盖回草稿
+
+### 原实现为什么会出错
+
+`ScheduleService.patch()` 先 `get()` 读 DRAFT v1，在内存中改成 v2，最后调用 `PgScheduleRepository.save()`。原 `save()` 是 `INSERT ... ON CONFLICT (id) DO UPDATE`，`SET status = EXCLUDED.status`，没有检查读取时的版本或当前状态。
+
+因此下面时序会稳定重现问题：
+
+1. 编辑请求读到 DRAFT v1 并算出 v2；
+2. 接受请求的条件更新成功，数据库变成 ACTIVE v1，同时在 Outbox 写入 `schedule.accepted`；
+3. 旧编辑请求随后执行无条件的 UPSERT，把 ACTIVE 覆盖为 DRAFT v2；
+4. 数据库看起来又是草稿，但后台已经收到计划生效事件。
+
+### 修改方法
+
+- 在 `PgScheduleRepository.save(record, { expectedVersion, expectedStatus: 'DRAFT' })` 中改为单条条件 UPDATE：
+
+  ```sql
+  UPDATE schedules
+     SET status = $1, version = $2, ...
+   WHERE id = $8 AND owner_id = $9 AND status = 'DRAFT' AND version = $11
+  RETURNING *
+  ```
+
+  返回 0 行时向服务层返回 `null`；服务层重新读取记录并返回 409（ACTIVE 时为 `SCHEDULE_NOT_EDITABLE`，版本变化时为 `VERSION_CONFLICT`），绝不返回一个没有落库的新版本。
+
+- `save` 现在必须提供 `expectedVersion`；不再允许没有条件的覆盖写。
+- `generate()` 改用独立的 `create()`：`INSERT ... ON CONFLICT DO NOTHING RETURNING id`，只创建不覆盖，并发的同一 owner/week 请求由 `(owner_id, week)` 唯一约束裁决。
+- `patch()` 在副本上组装下一版本；数据库更新成功后才返回该副本。`MemoryScheduleRepository` 也实现同样的 `create / save(expectedVersion) / acceptWithOutbox` 语义，单元测试不会掩盖数据库问题。
+- 相关代码：`apps/api/schedules/repository.js`、`apps/api/schedules/service.js`，回归用例：`apps/api/schedules.persistence.test.js`、`apps/api/postgres.integration.test.js`。
+
+## 二、问题 2：PGlite 并发接受返回成功但被回滚，以及 409 语义不统一
+
+### PGlite 根因
+
+PGlite 是单连接 WASM PostgreSQL。原来的 `acceptWithOutbox()` 用同一个连接手工交错执行 `BEGIN → UPDATE → INSERT → COMMIT/ROLLBACK`。多个请求并发时语句会串到另一事务里，出现“调用方收到成功，但另一个事务的 ROLLBACK 把已提交的数据撤掉”，最终 ACTIVE 为 0、Outbox 也可能为 0。
+
+### PGlite / PostgreSQL 统一事务实现
+
+新增 `apps/api/database.js`，统一提供 `query(sql, params)`、`transaction(callback)` 和 `close()`：
+
+- PGlite：调用 `raw.transaction(tx => callback(tx))`，使用 PGlite 自己的互斥事务队列，不能在连接上手工 `BEGIN/COMMIT`；
+- PostgreSQL：从 `pg.Pool` 取独立客户端，`BEGIN → callback(client) → COMMIT`，失败 `ROLLBACK`，最后 `release()`。
+
+`acceptWithOutbox()` 在同一事务中执行：
+
+1. 条件 UPDATE：`WHERE id = $1 AND owner_id = $6 AND status = 'DRAFT' AND version = $5`；
+2. 只有 UPDATE 返回该排期，才插入唯一一条 `schedule.accepted` Outbox；
+3. Outbox 插入异常或事件键冲突时抛错，使状态更新一起回滚；提交成功后才返回 `{ applied: true }`。
+
+Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<version>`）；新表直接创建完整列，旧 PR #2 的 outbox 表会通过 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`、回填 `event_key` 后加非空/唯一约束，原数据不丢。
+
+### 响应语义统一为 D10
+
+设计要求是“同版本并发接受恰好一次成功，其余 409”，不是幂等返回成功。现在：
+
+- 只有仍是 DRAFT 且 `body.version === record.version` 的请求能进入条件 UPDATE；
+- 20 个并发请求中恰好 1 个返回 200；其余 19 个重新读取当前记录后返回 409；
+- 如果先成功的是接受，其余请求为 409 `SCHEDULE_ALREADY_ACCEPTED`；
+- 如果先成功的是编辑，接受请求为 409 `VERSION_CONFLICT`（或 `SCHEDULE_NOT_EDITABLE`）；
+- 顺序重复接受同版本同样返回 409，不再返回成功。
+
+对应测试：
+
+- `apps/api/schedules.persistence.test.js`：PGlite 下 20 次并发接受、20 次并发编辑、确定性复现“接受先提交，旧 PATCH 后保存”；
+- `apps/api/postgres.integration.test.js`：用真实 PostgreSQL 16 重跑 20 次并发接受和接受/编辑竞争；
+- `apps/api/http.integration.test.js`：通过真实 Fastify HTTP 路由，20 个请求的状态码严格为 `[200, 409 × 19]`。
+
+## 三、问题 3：自动化测试失败
+
+### 根因与修复
+
+1. **路由测试 mock 对象缺 `addHook`**：持久化仓库在插件初始化阶段打开并注册 `onClose`，但 `createHarness()` 没有 `addHook`。补齐 `addHook('onClose', ...)`、`close()`，也补上提醒路由需要的 `put()`；并在每个用例通过 `t.after(() => app.close())` 关闭 PGlite。
+2. **`service.get` / `service.patch` / `service.accept` 改成异步后仍按同步调用**：所有调用改为 `await`；异步拒绝一律用 `await assert.rejects(...)`，不再使用会吞掉 Promise 的 `assert.throws(...)`。
+3. **旧测试把“接受幂等成功”当成约定**：按 D10 改成第二次接受必须 409 `SCHEDULE_ALREADY_ACCEPTED`。
+4. **测试脚本覆盖 Worker**：`package.json` 的 `test` 改为运行 `apps/api/*.test.js` 和 `apps/worker/*.test.js`，并使用 `--test-isolation=none` 避免 Windows 沙箱/部分终端下 `node --test` 再派生测试子进程时的限制；测试文件彼此独立、均使用随机 UUID owner 或内存库。
+
+## 四、问题 4：补齐提醒模块
+
+新增 `apps/api/reminders/` 与 `apps/api/outbox/`，并重写 Worker 主入口。现在不是只有 `probe`。
+
+### 1. 提醒规则计算与持久化
+
+- `reminders/rule.js`：纯函数规则引擎。
+  - 默认截止前 `1440` / `60` 分钟（`leadMinutes`），时间块开始前 `10` 分钟（`startLeadMinutes`）；
+  - 有限范围、类型、通道集合校验；`leadMinutes` 去重降序；
+  - 支持 `quietHours {start, end, timeZone}`，落在免打扰时段的触发时刻顺延到该时段结束；
+  - `channels` 中 `in_app` 自动保留在最后，作为最终兜底；
+  - 生成稳定去重键和目标时刻，输出可直接落库的候选列表。
+- `reminders/service.js`：
+  - `getSettings / updateSettings` 将规则保存到 `reminder_settings`（settings JSONB + version）；规则更新会删除未到期的旧 PENDING 提醒、回收旧 Outbox，再按新规则重建；
+  - `scan()` / `materializeSchedule()` 只读 ACTIVE 计划，在事务内写 `reminders` 与 `reminder.created` Outbox；`dedupe_key` 唯一，重复扫描 `ON CONFLICT DO NOTHING`；
+  - `list / ack / mute`：owner 隔离；`ackedAt` 是独立字段，静音仅改状态为 `MUTED`。
+- 数据表（`reminders/schema.js`）：`reminder_settings`、`reminders`、`reminder_deliveries`。保存规则快照（channels JSON）、触发时刻、参考时刻、提前量、状态、尝试次数、下次重试时间、租约、投递通道、最后错误与确认时间。投递日志按 `(reminder_id, channel, attempt_no)` 唯一。
+
+### 2. Outbox 事件转发
+
+- `outbox/relay.js` 的 `OutboxRelay.dispatchPending()`：
+  - 事务内用带过期时间的 `locked_at / locked_by` 领取（PostgreSQL 下 `FOR UPDATE SKIP LOCKED`，PGlite 事务互斥）；
+  - 到 `available_at` 才转发；BullMQ `jobId` 固定为 Outbox 记录的 UUID；
+  - 入队成功才写 `dispatched_at`；入队失败释放锁，保留 `last_error`，下一 tick 重试；
+  - 崩溃只会导致至少一次重投，不会丢失未入队事件。
+- 事件类型：`schedule.accepted`（接受事务里同写）和 `reminder.created`（提醒物化事务里同写），均带唯一 `event_key`。
+
+### 3. BullMQ Worker 幂等消费
+
+- `apps/worker/processor.js` 是可直接测试的事件处理器：
+  - `schedule.accepted` → `materializeSchedule`（唯一键保证重放不重复建提醒）；
+  - `reminder.created` → `DeliveryService.deliver`（终态记录直接返回，不再调用通道）；
+  - 可重试失败抛出错误，由 BullMQ 的 `attempts / backoff` 重试。
+- `apps/worker/main.js` 同时运行事件 Worker 与原有 `development-probe` Worker；创建 `assignment-events` 队列、OutboxRelay、ReminderService、DeliveryService，注册 `completed/failed/error` 日志与优雅关闭。
+- 队列：`OUTBOX → BullMQ(assignment-events) → Worker`；Redis 只是投递通道，不是唯一事实来源。
+
+### 4. 重启恢复扫描
+
+- Worker 启动时立即执行一次 tick，此后按 `WORKER_TICK_MS` 周期执行：
+  1. `reminderService.scan()`：从 ACTIVE 计划补齐遗漏提醒和 Outbox；
+  2. `relay.dispatchPending()`：转发未转发 Outbox；
+  3. `relay.recoverDueDeliveries()`：按 `reminders.status='PENDING' AND next_attempt_at <= now AND 租约空闲` 找回业务上仍待投递的提醒，用原 Outbox UUID 作为 jobId 幂等补投。若旧 job 处于 failed/completed，会先移除再补；若在 waiting/delayed/active 则保持原任务。
+- 因此进程重启或 Redis 数据丢失后，已持久化的待投递提醒可以恢复；重复的 `schedule.accepted` / `reminder.created` 不会重复建业务提醒，也不会再次调用已进入终态的通道。
+
+### 5. 提醒投递、失败重试与降级
+
+- `reminders/delivery.js`：
+  - `webpush` / `email` 是通用 JSON webhook 适配器（`REMINDER_WEBPUSH_URL` / `REMINDER_EMAIL_URL` 及可选 `_TOKEN`）；`in_app` 始终可用，作为最终兜底；
+  - 每个通道对 408/429/5xx 或网络错误可重试（默认 3 次、指数退避）；其它 4xx 为永久失败，立即转下一通道；
+  - 状态：`PENDING → DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`、`FAILED`（全通道失败）；`next_attempt_at`、`attempts`、`last_error`、`delivered_channel`、`delivered_at` 与日志都持久化；
+  - 以 `lease_until` 租约领取；租约过期可被恢复扫描接管；
+  - HTTP 请求带稳定 `Idempotency-Key`，但按设计只承诺至少一次，不把通道接受说成用户已读，也不承诺外部恰好一次。
+- Webhook 如未配置，该通道视为不可用并立即降级；这样本地无外部服务时仍能通过 `in_app` 看到真实状态 `FALLBACK_DELIVERED`。
+
+## 五、额外必须说明的修改
+
+### 共享数据库与身份
+
+- 原 API 中导入存储和排期存储各自打开 PGlite 目录，多个 PGlite 实例看不到彼此的写入并可能用旧快照覆盖文件。`createApp()` 现在通过 `apps/api/database.js` 只打开一个数据库适配器，imports、schedules、reminders 共用它。
+- `apps/api/identity.js` 将 `scheduler_owner` Cookie 的生成/读取放到根作用域 hook：导入、排期、提醒使用同一个 owner；Fastify 插件各自封装 hook 时不会再产生两套身份。PGlite 与 PostgreSQL 的 `schedules.owner_id` 保持 UUID 类型。
+- imports 的 SQL 仍保留原有表结构，但存储层改为接收共享 database；所有查询、清理定时器与 `onClose` 关闭行为保持。
+
+### 测试与构建
+
+- 新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试（设置 `TEST_DATABASE_URL` 后启用）。
+- `npm test`：38 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 40 项全部通过。
+- `npm run build`：`tsc --noEmit` 与 Vite 生产构建通过。
+- 已用 `docker compose up -d --wait` 启动真实 PostgreSQL 16 / Redis 7，运行 API + Worker 端到端：接受排期后 Worker 经 BullMQ 处理，未配置外部通道时两条即时提醒落为 `FALLBACK_DELIVERED` / `in_app`，一条未来提醒保持 `PENDING`。
+
+## 六、应用这些改动
+
+本地完整代码在 `assignment-scheduler` 目录的 `fix/pr-2-review` 分支。若要把更新写回原 PR 分支：
+
+```sh
+git push origin fix/pr-2-review:feat/schedules-persistence
+```
+
+不要再用旧 PR #2 的 `apps/api/schedules/repository.js` 覆盖本分支；它包含数据库迁移、条件更新和 PGlite 事务修复。升级已有数据库无需手工删表：启动时 `openDatabase()` 会执行幂等建表及 `outbox` 旧列回填。
+
+> 范围说明：本次补齐的是提醒的后端规则、持久化、HTTP API 和 Worker；Web 端尚未新增提醒页面。外部 Web Push/邮件通过通用 webhook 接入，未配置时使用应用内兜底并由 `GET /api/reminders` 提供数据。

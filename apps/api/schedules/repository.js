@@ -1,8 +1,7 @@
-import { mkdir } from 'node:fs/promises'
-import { PGlite } from '@electric-sql/pglite'
-import pg from 'pg'
+import { randomUUID } from 'node:crypto'
+import { isUuid } from '../identity.js'
 
-const schema = `
+export const SCHEDULE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS schedules (
     id uuid PRIMARY KEY,
     owner_id uuid NOT NULL,
@@ -18,37 +17,14 @@ const schema = `
     UNIQUE (owner_id, week)
   );
   CREATE INDEX IF NOT EXISTS schedule_owner_week ON schedules(owner_id, week);
-  CREATE TABLE IF NOT EXISTS outbox (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    aggregate_id uuid NOT NULL,
-    event_type text NOT NULL,
-    payload jsonb NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    dispatched_at timestamptz
-  );
-  CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(created_at) WHERE dispatched_at IS NULL;
 `
 
-export async function openScheduleStore({ databaseUrl, directory } = {}) {
-  let db
-  if (databaseUrl) {
-    db = new pg.Pool({ connectionString: databaseUrl })
-  } else {
-    if (directory) await mkdir(directory, { recursive: true })
-    db = new PGlite(directory)
-  }
-  const close = () => (databaseUrl ? db.end() : db.close())
-  try {
-    if (databaseUrl) await db.query(schema)
-    else await db.exec(schema)
-  } catch (error) {
-    await close()
-    throw error
-  }
-  return { db, close, databaseUrl }
+function iso(value) {
+  if (value == null) return null
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString()
 }
 
-function rowToRecord(row) {
+export function rowToRecord(row) {
   if (!row) return null
   return {
     id: row.id,
@@ -59,108 +35,137 @@ function rowToRecord(row) {
     input: row.input,
     current: row.current,
     history: row.history,
-    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
-    acceptedAt: row.accepted_at
-      ? row.accepted_at instanceof Date
-        ? row.accepted_at.toISOString()
-        : row.accepted_at
-      : null,
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+    acceptedAt: iso(row.accepted_at),
   }
 }
 
+function recordValues(record) {
+  return [
+    record.id,
+    record.owner,
+    record.week,
+    record.status,
+    record.version,
+    JSON.stringify(record.input),
+    JSON.stringify(record.current),
+    JSON.stringify(record.history),
+    record.createdAt,
+    record.updatedAt,
+    record.acceptedAt,
+  ]
+}
+
 export class PgScheduleRepository {
-  constructor(store) {
-    this.store = store
+  constructor(database) {
+    this.database = database
   }
 
   get db() {
-    return this.store.db
+    return this.database.raw
   }
 
   async get(id) {
-    const { rows } = await this.db.query('SELECT * FROM schedules WHERE id = $1', [id])
+    if (!isUuid(id)) return null
+    const { rows } = await this.database.query('SELECT * FROM schedules WHERE id = $1', [id])
     return rowToRecord(rows[0])
   }
 
   async findByOwnerWeek(owner, week) {
-    const { rows } = await this.db.query(
+    if (!isUuid(owner)) return null
+    const { rows } = await this.database.query(
       'SELECT * FROM schedules WHERE owner_id = $1 AND week = $2',
       [owner, week],
     )
     return rowToRecord(rows[0])
   }
 
-  async save(record) {
-    await this.db.query(
+  /**
+   * 只创建，不覆盖。并发创建同一 owner/week 时由唯一约束裁决，返回 false 交给
+   * 服务层转换为 SCHEDULE_EXISTS，而不是静默更新另一条排期。
+   */
+  async create(record) {
+    const { rows } = await this.database.query(
       `INSERT INTO schedules (id, owner_id, week, status, version, input, current, history,
          created_at, updated_at, accepted_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-       ON CONFLICT (id) DO UPDATE SET
-         status = EXCLUDED.status,
-         version = EXCLUDED.version,
-         input = EXCLUDED.input,
-         current = EXCLUDED.current,
-         history = EXCLUDED.history,
-         updated_at = EXCLUDED.updated_at,
-         accepted_at = EXCLUDED.accepted_at`,
+       ON CONFLICT DO NOTHING
+       RETURNING id`,
+      recordValues(record),
+    )
+    return rows.length === 1
+  }
+
+  /**
+   * 数据库层乐观锁：只有仍为 DRAFT 且版本等于读取时版本，才允许写入新版本。
+   * 接受请求先提交时 UPDATE 0 行，绝不能把刚生效的 ACTIVE 覆盖回 DRAFT。
+   */
+  async save(record, { expectedVersion, expectedStatus = 'DRAFT' } = {}) {
+    if (!Number.isInteger(expectedVersion)) {
+      throw new TypeError('save 必须提供读取时的 expectedVersion')
+    }
+    const { rows } = await this.database.query(
+      `UPDATE schedules
+       SET status = $1, version = $2, input = $3, current = $4, history = $5,
+           updated_at = $6, accepted_at = $7
+       WHERE id = $8 AND owner_id = $9 AND status = $10 AND version = $11
+       RETURNING *`,
       [
-        record.id,
-        record.owner,
-        record.week,
         record.status,
         record.version,
         JSON.stringify(record.input),
         JSON.stringify(record.current),
         JSON.stringify(record.history),
-        record.createdAt,
         record.updatedAt,
         record.acceptedAt,
+        record.id,
+        record.owner,
+        expectedStatus,
+        expectedVersion,
       ],
     )
-    return record
+    return rowToRecord(rows[0])
   }
 
   /**
-   * 接受草稿 + 写 outbox 事件，同一事务。
-   * 使用 status='DRAFT' AND version=$version 条件保证并发只有一次成功。
-   * 返回 { applied: true, record } 或 { applied: false }。
+   * 接受草稿与写 Outbox 在同一事务提交。PGlite 必须使用它的 transaction() 互斥
+   * 接口；PostgreSQL 则使用单独连接上的 BEGIN/COMMIT。条件 UPDATE 是并发裁决点：
+   * 同版本只有一个请求能把 DRAFT 改为 ACTIVE。
    */
   async acceptWithOutbox(record, eventPayload) {
-    const client = this.store.databaseUrl ? await this.db.connect() : this.db
-    const run = async (sql, params) => {
-      if (typeof client.query === 'function') return client.query(sql, params)
-      throw new Error('Database client does not support query')
-    }
-    try {
-      await run('BEGIN', [])
-      const updated = await run(
+    return this.database.transaction(async tx => {
+      const updated = await tx.query(
         `UPDATE schedules
-         SET status = $1, updated_at = $2, accepted_at = $3
-         WHERE id = $4 AND status = 'DRAFT' AND version = $5
+         SET status = $2, updated_at = $3, accepted_at = $4
+         WHERE id = $1 AND owner_id = $6 AND status = 'DRAFT' AND version = $5
+         RETURNING *`,
+        [
+          record.id,
+          record.status,
+          record.updatedAt,
+          record.acceptedAt,
+          record.version,
+          record.owner,
+        ],
+      )
+      if (updated.rows.length === 0) return { applied: false }
+
+      const eventId = randomUUID()
+      const eventKey = `schedule.accepted:${record.id}:${record.version}`
+      const inserted = await tx.query(
+        `INSERT INTO outbox
+           (id, event_key, aggregate_type, aggregate_id, event_type, payload, available_at, created_at)
+         VALUES ($1, $2, 'schedule', $3, 'schedule.accepted', $4, $5, $5)
+         ON CONFLICT (event_key) DO NOTHING
          RETURNING id`,
-        [record.status, record.updatedAt, record.acceptedAt, record.id, record.version],
+        [eventId, eventKey, record.id, JSON.stringify(eventPayload), record.acceptedAt],
       )
-      if (!updated.rows || updated.rows.length === 0) {
-        await run('ROLLBACK', [])
-        return { applied: false }
+      if (inserted.rows.length !== 1) {
+        // 状态更新成功却缺少唯一事件说明数据已损坏；抛错使状态更新一并回滚。
+        throw new Error(`schedule.accepted 事件已存在：${eventKey}`)
       }
-      await run(
-        `INSERT INTO outbox (aggregate_id, event_type, payload)
-         VALUES ($1, $2, $3)`,
-        [record.id, 'schedule.accepted', JSON.stringify(eventPayload)],
-      )
-      await run('COMMIT', [])
-      return { applied: true, record }
-    } catch (error) {
-      try {
-        await run('ROLLBACK', [])
-      } catch {
-        // ignore rollback failure
-      }
-      throw error
-    } finally {
-      if (this.store.databaseUrl && typeof client.release === 'function') client.release()
-    }
+      return { applied: true, record: rowToRecord(updated.rows[0]), eventId }
+    })
   }
 }

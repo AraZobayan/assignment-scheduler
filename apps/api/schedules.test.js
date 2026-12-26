@@ -147,13 +147,13 @@ test('草稿：版本递增、锁定块在重排后保留、旧版本可读', as
   assert.equal(preserved.locked, true)
   assertNoOverlap(replanned.items)
 
-  const old = service.get('alice', draft.id, { version: 1 })
+  const old = await service.get('alice', draft.id, { version: 1 })
   assert.equal(old.version, 1)
   assert.equal(old.currentVersion, 3)
   assert.equal(old.items.some(item => item.id === lockedItem.id && item.locked), false)
 })
 
-test('草稿：陈旧版本冲突、接受幂等且只改状态、接受后不能再调整', async () => {
+test('草稿：陈旧版本冲突、接受只成功一次、接受后不能再调整', async () => {
   const repository = new MemoryScheduleRepository()
   const service = new ScheduleService({
     repository,
@@ -183,10 +183,15 @@ test('草稿：陈旧版本冲突、接受幂等且只改状态、接受后不�
   assert.ok(accepted.acceptedAt)
   assert.equal(accepted.items.length, draft.items.length)
 
-  // 同版本重试幂等。
-  const acceptedAgain = await service.accept('alice', draft.id, { version: 1 })
-  assert.equal(acceptedAgain.status, 'ACTIVE')
-  assert.equal(acceptedAgain.acceptedAt, accepted.acceptedAt)
+  // 设计 D10：同一个版本只有一次接受成功，重复请求必须 409。
+  await assert.rejects(
+    () => service.accept('alice', draft.id, { version: 1 }),
+    error =>
+      error instanceof ScheduleError &&
+      error.code === 'SCHEDULE_ALREADY_ACCEPTED' &&
+      error.statusCode === 409 &&
+      error.details.currentVersion === 1,
+  )
 
   await assert.rejects(
     () =>
@@ -198,7 +203,7 @@ test('草稿：陈旧版本冲突、接受幂等且只改状态、接受后不�
   )
 
   // 不同用户不可见。
-  assert.throws(
+  await assert.rejects(
     () => service.get('bob', draft.id),
     error => error instanceof ScheduleError && error.code === 'SCHEDULE_NOT_FOUND',
   )

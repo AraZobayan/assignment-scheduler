@@ -9,6 +9,7 @@ import { cloneSampleInput, sampleScheduleInput } from './schedules/sample.js'
  */
 function createHarness() {
   const routes = []
+  const closeHooks = []
 
   function match(pattern, pathname) {
     const patternParts = pattern.split('/')
@@ -67,6 +68,15 @@ function createHarness() {
     patch(path, handler) {
       routes.push({ method: 'PATCH', path, handler })
     },
+    put(path, handler) {
+      routes.push({ method: 'PUT', path, handler })
+    },
+    addHook(name, handler) {
+      if (name === 'onClose') closeHooks.push(handler)
+    },
+    async close() {
+      while (closeHooks.length) await closeHooks.pop()()
+    },
     inject(options) {
       return invoke(options.method ?? 'GET', options.url, {
         body: options.payload,
@@ -78,8 +88,9 @@ function createHarness() {
   return { app, invoke }
 }
 
-test('路由：生成、查询、锁定、重排、接受与陈旧版本冲突', async () => {
+test('路由：生成、查询、锁定、重排、接受与陈旧版本冲突', async t => {
   const { app, invoke } = createHarness()
+  t.after(() => app.close())
   app.get('/api/assignments', async (request, reply) => {
     request.params = request.params ?? {}
     return reply.send({ assignments: sampleScheduleInput.assignments })
@@ -150,6 +161,13 @@ test('路由：生成、查询、锁定、重排、接受与陈旧版本冲突',
   assert.equal(accepted.statusCode, 200, JSON.stringify(accepted.body))
   assert.equal(accepted.json().status, 'ACTIVE')
 
+  const acceptedAgain = await invoke('POST', `/api/schedules/${draft.id}/accept`, {
+    headers,
+    body: { version: 3 },
+  })
+  assert.equal(acceptedAgain.statusCode, 409)
+  assert.equal(acceptedAgain.json().code, 'SCHEDULE_ALREADY_ACCEPTED')
+
   const duplicate = await invoke('POST', '/api/schedules', {
     body: bodyWithoutAssignments,
     headers,
@@ -165,8 +183,9 @@ test('路由：生成、查询、锁定、重排、接受与陈旧版本冲突',
   assert.equal(missingVersion.json().code, 'VALIDATION_ERROR')
 })
 
-test('路由：POST /api/schedules 忽略请求体 assignments，只接受服务器已确认作业', async () => {
+test('路由：POST /api/schedules 忽略请求体 assignments，只接受服务器已确认作业', async t => {
   const { app, invoke } = createHarness()
+  t.after(() => app.close())
   let serverAssignments = []
   app.get('/api/assignments', async (request, reply) => {
     request.params = request.params ?? {}
@@ -214,8 +233,9 @@ test('路由：POST /api/schedules 忽略请求体 assignments，只接受服务
   assert.ok(!draft.items.some(item => item.assignmentId === 'fake-unaudited'))
 })
 
-test('路由：空 tasks 不会生成空排期，而是补齐所有已确认作业的规则估时', async () => {
+test('路由：空 tasks 不会生成空排期，而是补齐所有已确认作业的规则估时', async t => {
   const { app, invoke } = createHarness()
+  t.after(() => app.close())
   app.get('/api/assignments', async (request, reply) => {
     request.params = request.params ?? {}
     return reply.send({ assignments: sampleScheduleInput.assignments })

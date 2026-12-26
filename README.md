@@ -1,6 +1,6 @@
 # 智能作业排期与提醒助手
 
-把课程作业说明转成可核对的任务，根据空闲时段生成排期草稿，学生接受后按计划提醒。首个提交提供 Web、API 和独立 Worker 的开发入口。业务功能从下列三项任务开始。
+把课程作业说明转成可核对的任务，根据空闲时段生成排期草稿，学生接受后按已生效计划持久化提醒。项目包含 Web、API 和独立 Worker；PostgreSQL 是业务事实来源，Redis / BullMQ 负责可靠投递。
 
 ## 本地启动
 
@@ -14,15 +14,52 @@ npm test
 npm run build
 ```
 
-分别在两个终端运行 `npm run dev:api` 和 `npm run dev:web`。打开 http://localhost:5173，点击「填入示例 → 解析说明」，修改作业名称后点「确认入库」。刷新后从「已导入作业」核对保存结果。API 进程健康端点为 `GET /api/health`。
+只启动导入与排期 API、网页时：
+
+```sh
+npm run dev:api
+npm run dev:web
+```
+
+打开 http://localhost:5173，点击「填入示例 → 解析说明」，修改作业名称后点「确认入库」。默认使用 **同一个 PGlite 实例**同时保存导入记录、排期草稿和提醒设置，数据目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离；导入、排期和提醒接口共用该身份。
+
+### 完整提醒链路（PostgreSQL 16 + Redis 7 + Worker）
+
+PGlite 同一时刻只能被一个进程安全读写，因此 API 与独立 Worker 联调时**必须使用同一个 PostgreSQL 数据库**。先启动 Compose，再分别启动 API 和 Worker。
+
+PowerShell：
+
+```powershell
+docker compose up -d --wait
+
+$env:DATABASE_URL = 'postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler'
+npm run dev:api
+
+# 另开一个 PowerShell 终端
+$env:DATABASE_URL = 'postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler'
+npm run dev:worker
+```
+
+bash / zsh：
+
+```sh
+docker compose up -d --wait
+
+export DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler'
+npm run dev:api
+
+# 另开一个终端
+export DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler'
+npm run dev:worker
+```
+
+Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一个看不到 API 写入的 PGlite 文件。需要展示 Worker 处理过程时，可临时把两个进程的 `WORKER_TICK_MS` 设为 `5000`（默认 `60000`）。`npm run queue:probe` 仍可用，会向独立的开发探针队列发送任务，用来检查 Redis 与 Worker 是否连通。
 
 ### 作业导入与确认（UC-01、UC-03）
 
 每次导入一份作业。可手填、粘贴说明或邮件正文，也可在浏览器读取 TXT、MD、DOCX、带文字层的 PDF 和 EML。文件上限 5 MB，PDF 上限 50 页。对于包含多项作业的大纲，先在文本框里保留本次作业的内容，最多 12000 字。
 
 本地规则识别带标签的字段和明确的年月日、时分。置信度是规则匹配强度或模型返回的分数，低于 80% 的候选项和缺失的必填项会标黄。取消会删除草稿，保留输入框中的文字供修改。确认后才会生成可供排期使用的作业。
-
-开发环境默认用 PGlite 保存到 `.data/assignments`。可在启动 API 前设置 `DATABASE_URL=postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler` 连接下方 Compose 中的 PostgreSQL。开发版使用浏览器的 HttpOnly Cookie 区分用户，联调请保持同一主机名和 Cookie。接入账号系统时将 `req.owner` 绑定到已登录用户。
 
 可选 AI 解析由 API 进程读取环境变量 `IMPORT_AI_URL`（完整的 Chat Completions 兼容地址）、`IMPORT_AI_MODEL` 和 `IMPORT_AI_KEY`。配置地址和模型后，页面会提供勾选项。勾选后服务端会遮盖常见的姓名、学号和邮箱标记，再发给模型。总超时 8 秒，最多重试一次，失败时切换到本地规则。
 
@@ -33,29 +70,102 @@ npm run build
 | `POST /api/imports/:id/confirm` | 传入 `{fields: {course, title, deadline_at, deliverable, constraints}}`，仅 constraints 选填。时间使用北京时间 `YYYY-MM-DDTHH:mm`。首次写入返回 201，同内容重试返回 200，冲突返回 409，会话失效返回 410。 |
 | `GET /api/assignments` | 读取当前浏览器的已确认作业。排期端取 `assignments[]` 的 `id, course, title, dueAt, deliverable, constraints`，其中 `dueAt` 为 UTC ISO 时间。字段来源及修正保存在 `parsedFields` 和 `corrections`。 |
 
-开发后台任务时，先启动 Docker，再运行：
+### 排期草稿与接受（UC-05、UC-06）
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /api/schedules` | 传入 `now, week, availability, blocked, preferences, tasks`。`assignments` 只能由服务端读取已确认作业，请求体里的同名字段被忽略。生成 DRAFT v1；同一 owner 同一周重复生成返回 409 `SCHEDULE_EXISTS`。 |
+| `GET /api/schedules/:id?version=N` | 读取当前草稿或指定历史版本；其他 owner 读到 404。 |
+| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?}`，每次成功产生新版本。条件更新只允许写入仍为 DRAFT 且版本等于读取版本的记录，冲突返回 409。移动时间块会自动锁定，重排保留锁定块。 |
+| `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一版本并发接受**恰好一个 200**，其余为 409：先到者成功后，后续请求为 `SCHEDULE_ALREADY_ACCEPTED`；期间被 PATCH 改了版本则为 `VERSION_CONFLICT`。不再把重复接受当成幂等成功。 |
+
+接受时，`status: DRAFT → ACTIVE` 与唯一一条 `schedule.accepted` Outbox 事件在同一数据库事务提交。PATCH 使用数据库层乐观锁，先开始的旧编辑不能在接受成功后把状态覆盖回草稿。
+
+### 提醒规则、投递与恢复（UC-07、UC-08、UC-13）
+
+提醒只从 `ACTIVE` 计划生成。默认规则：
+
+- 每个作业截止前 `1440`、`60` 分钟各一条（`deadline`）；
+- 每个已排时间块开始前 `10` 分钟一条（`task_start`）；
+- 通道顺序 `webpush → email → in_app`；`in_app` 永远保留在最后作为降级；
+- 默认不启用免打扰。设置后，`quietHours` 格式为 `{start:"22:00", end:"08:00", timeZone:"Asia/Shanghai"}`，落在此窗口内的触发时刻顺延到窗口结束。
+
+同一个 `schedule + 版本 + 规则 + 目标时刻 + 通道` 有稳定的自然去重键；重复扫描、接受事件重投或 Worker 重启都不会重复生成业务提醒。规则修改会删除尚未到期的旧规则 PENDING 提醒并按新规则重新生成，已投递、失败和历史记录保留。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/reminders` | 返回 `{reminders: [...]}`。每条含 `kind, course, title, triggerAt, referenceAt, leadMinutes, status, channels, deliveredChannel, attempts, nextAttemptAt, ackedAt, lastError` 等字段。 |
+| `POST /api/reminders/:id/ack` | 记录 `ackedAt`。这是单独的确认字段，不会改变投递状态，也不等于“已读回执”。 |
+| `POST /api/reminders/:id/mute` | 静音这一条 PENDING 提醒并置 `MUTED`；已投递终态返回 409 `REMINDER_NOT_MUTABLE`。重复静音幂等。 |
+| `GET /api/reminder-settings` | 读取当前 owner 的规则；首次读取会把默认规则落库。 |
+| `PUT /api/reminder-settings` | 部分更新 `leadMinutes, startLeadMinutes, quietHours, channels`。`leadMinutes` 为 1–10 个 0–43200 的整数；`startLeadMinutes` 可为整数或 `null`（关闭开始前提醒）；`channels` 支持 `webpush/email/in_app`，`in_app` 自动补到末尾。 |
+
+提醒状态：`PENDING`（已持久化待投递）、`DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`、`FAILED`。`ackedAt` 可叠加在投递状态上。每次通道尝试另存 `reminder_deliveries`，包括通道、尝试序号、结果、错误与供应商消息 ID；通道接受不等于用户已读。
+
+运行时链路：
+
+1. 接受草稿写 `schedule.accepted` Outbox。
+2. Worker 轮询 Outbox，按 `available_at` 到点转发到 BullMQ `assignment-events` 队列。入队成功后才记 `dispatched_at`；失败则保留待转发。
+3. `schedule.accepted` 处理器幂等生成 Reminder 和 `reminder.created` Outbox；Worker 每分钟扫描所有 ACTIVE 计划补齐遗漏。
+4. `reminder.created` 处理器按通道顺序投递。可重试失败默认每通道最多 3 次、指数退避；主通道耗尽后在同一作业内继续降级，全部失败才置 `FAILED` 并保留错误。
+5. Worker 启动及每个 tick 都会调用恢复扫描：Redis 清空或任务丢失后，按数据库中仍 `PENDING` 且到期的 Reminder 用原 Outbox ID 作为 BullMQ `jobId` 补投；重复消费不会再次调用已进入终态的通道。
+
+这是**至少一次投递**：数据库事务保证业务状态与 Outbox 一致，BullMQ jobId 与数据库唯一键减少重复。外部通道已接受但进程在落盘前崩溃的极端窗口仍可能重复，HTTP 适配器会携带稳定的 `Idempotency-Key` 供供应商去重，不宣称外部“恰好一次”。
+
+可选的通用 Webhook 配置（未配置时对应通道记为未配置，直接进入下一降级通道）：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `REMINDER_WEBPUSH_URL`、`REMINDER_WEBPUSH_TOKEN` | 未配置 | Web Push 网关地址与可选 Bearer Token |
+| `REMINDER_EMAIL_URL`、`REMINDER_EMAIL_TOKEN` | 未配置 | 邮件网关地址与可选 Bearer Token |
+| `REMINDER_HTTP_TIMEOUT_MS` | `8000` | 单次通道超时 |
+| `REMINDER_MAX_ATTEMPTS` | `3` | 每个通道最大尝试次数 |
+| `REMINDER_RETRY_BASE_MS` | `1000` | 指数退避基数 |
+| `REMINDER_LEASE_MS` | `30000` | Reminder 投递租约，过期后可由恢复扫描接管 |
+| `WORKER_TICK_MS` | `60000` | Worker 扫描/转发周期，最小 1000 |
+| `WORKER_CONCURRENCY` | `4` | 事件 Worker 并发数 |
+| `REDIS_URL` 或 `REDIS_HOST/REDIS_PORT/REDIS_PASSWORD/REDIS_DB` | `127.0.0.1:6379` | BullMQ Redis 连接 |
+
+Webhook 请求体为 `{type:"reminder.delivery", channel, attempt, idempotencyKey, reminder}`，`Idempotency-Key` 请求头为 `reminderId:channel`；返回任意 2xx 视为通道接受，408/429/5xx 可重试，其余 4xx 视为该通道永久失败并转下一通道。
+
+当前 Web 界面覆盖导入与确认；本分支补全了提醒的后端规则、持久化、HTTP API 与 Worker，尚未新增提醒页面。应用内兜底数据可从 `GET /api/reminders` 读取；`in_app` 适配器接受后状态为 `FALLBACK_DELIVERED`。
+
+## 验证
 
 ```sh
-docker compose up -d --wait
-npm run dev:worker
+npm test
+npm run build
 ```
 
-另开终端执行 `npm run queue:probe`，核对生产端的作业 ID 与 Worker 的 `Probe processed` 日志。探针使用专用开发队列。PostgreSQL 在 localhost:5432，数据库及用户名均为 scheduler，本地密码见 compose.yaml。Redis 在 localhost:6379。用 `docker compose stop` 停止基础服务并保留数据。
+默认 `npm test` 使用内存 PGlite，共 38 项通过、2 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
-## 三人并行开发建议
+PowerShell：
 
-| 首轮任务 | 入口与设计依据 | 第一个可验收结果 |
-| --- | --- | --- |
-| 作业导入与字段确认 | apps/web、apps/api；D06、D09 | 粘贴说明后展示字段依据，允许手改；模型不可用时可手填。确认后才创建作业。 |
-| 排期与草稿接受 | apps/api；D07、D10、D15 | 用固定样例生成无冲突时间块，列出排不下的工时；调整保留固定块，接受时校验草稿版本。 |
-| 提醒、持久化与恢复 | apps/worker、PostgreSQL；D02、D12 | 接受排期时在同一事务写业务记录与 Outbox；后台转发并幂等消费，重启后补扫到期提醒。 |
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler'
+npm test
+```
 
-先约定已确认作业、草稿版本与草稿接受事件的字段，再分别开功能分支提交 PR。首轮联调用一份作业说明贯穿三项任务。后续接入日历写入与撤销（D11、D13）及小组会议表决（D17）。外部写入和小组通知各自需要用户确认；日历调用结果未知时先对账。
+bash / zsh：
+
+```sh
+TEST_DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/scheduler' npm test
+```
+
+重点回归项：
+
+- 20 个同版本 accept：PGlite 与 PostgreSQL 16 都是恰好 1 个成功，其余 409；最终 `ACTIVE`，Outbox 恰好 1 条；
+- 20 个同版本 PATCH：只有 1 个成功，不产生同一版本的两个快照；
+- 接受先提交、旧 PATCH 后保存：旧 PATCH 收到 409，不覆盖 `ACTIVE`；
+- DRAFT 不生成提醒；重复扫描、重复接受事件、重复投递事件保持幂等；
+- 可重试失败先重试再降级；全通道失败保持 `FAILED`；Redis 数据丢失后从数据库恢复；
+- 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调。
 
 ## 架构与资料
 
-Web 使用 React 19、TypeScript 和 Vite。Fastify 5 承载模块化单体 API，路由调用应用服务，排期规则放在领域层。AI、日历、通知与存储通过端口接入。长任务由独立 Worker 执行，目标设计以 PostgreSQL 为业务事实来源，Redis 7 与 BullMQ 承担投递。当前 Compose 用于本地开发，生产部署拓扑见 D05。
+Web 使用 React 19、TypeScript 和 Vite。Fastify 5 承载模块化单体 API，路由调用应用服务，排期规则放在领域层。AI、日历、通知与存储通过端口接入。长任务由独立 Worker 执行，以 PostgreSQL 为业务事实来源，Redis 7 与 BullMQ 承担投递。当前 Compose 用于本地开发，生产部署拓扑见 D05。
 
 - [软件需求规格说明书](docs/SRS.docx)
 - [修订版系统设计说明书](docs/system-design.pdf)，第 3 章给出架构决策，第 6 章记录需求修订。
 - [设计模型索引](docs/models/00_模型清单.md)，包含可编辑模型、时序图和界面原型。
+- [PR #2 审查问题修复说明](docs/PR2-审查修复说明.md)，逐项对应并发保存、PGlite 事务、测试和提醒模块。
