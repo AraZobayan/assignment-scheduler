@@ -1,18 +1,10 @@
-import { createHash } from 'node:crypto'
 import { ScheduleError } from './scheduler.js'
 import { ScheduleService } from './service.js'
-
-function defaultOwnerOf(request) {
-  if (request.owner !== undefined && request.owner !== null && request.owner !== '') {
-    return String(request.owner)
-  }
-  const cookie = request.headers?.cookie
-  if (cookie) {
-    // 开发态：imports 插件还没有暴露 req.owner 时，用 Cookie 内容的哈希隔离浏览器。
-    return `cookie:${createHash('sha256').update(cookie).digest('hex').slice(0, 24)}`
-  }
-  return 'anonymous'
-}
+import { ownerFromRequest, isUuid } from '../identity.js'
+import { openDatabase } from '../database.js'
+import { ReminderService } from '../reminders/service.js'
+import { reminderRoutes } from '../reminders/routes.js'
+import { PgScheduleRepository } from './repository.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -30,21 +22,34 @@ function sendError(app, reply, error) {
   })
 }
 
-/**
- * 排期路由。需要在 imports 路由之后注册；默认通过 GET /api/assignments
- * 读取当前浏览器的已确认作业，因此不需要耦合 imports 内部实现。
- */
 export async function scheduleRoutes(app, options = {}) {
-  const service =
-    options.scheduleService ??
-    new ScheduleService({
-      repository: options.scheduleRepository,
+  let service = options.scheduleService
+  let database = options.database
+
+  if (!service) {
+    let repository = options.scheduleRepository
+    if (!repository) {
+      if (!database) {
+        database = await openDatabase({
+          databaseUrl: options.databaseUrl,
+          directory: options.scheduleDirectory ?? options.directory,
+        })
+        if (typeof app.addHook === 'function') {
+          app.addHook('onClose', async () => database.close())
+        }
+      }
+      repository = new PgScheduleRepository(database)
+    }
+    service = new ScheduleService({
+      repository,
       listAssignments: options.listAssignments,
       getAvailability: options.getAvailability,
       now: options.now,
     })
-  const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : defaultOwnerOf
-  const inject = options.inject ?? ((injectOptions) => app.inject(injectOptions))
+  }
+
+  const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : ownerFromRequest
+  const inject = options.inject ?? (injectOptions => app.inject(injectOptions))
 
   function confirmedAssignments(value) {
     const list = Array.isArray(value)
@@ -66,7 +71,6 @@ export async function scheduleRoutes(app, options = {}) {
     if (typeof options.listAssignments === 'function') {
       return confirmedAssignments(await options.listAssignments(owner, request))
     }
-    // Fastify 的 inject 支持在已就绪的实例上调用其它路由，只转发身份相关请求头。
     const headers = {}
     if (request.headers?.cookie) headers.cookie = request.headers.cookie
     if (request.headers?.authorization) headers.authorization = request.headers.authorization
@@ -122,6 +126,9 @@ export async function scheduleRoutes(app, options = {}) {
   app.get('/api/schedules/:id', async (request, reply) => {
     try {
       const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
       const version = request.query?.version
       return reply.send(await service.get(owner, request.params.id, { version }))
     } catch (error) {
@@ -132,6 +139,9 @@ export async function scheduleRoutes(app, options = {}) {
   app.patch('/api/schedules/:id', async (request, reply) => {
     try {
       const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
           ? request.body
@@ -145,6 +155,9 @@ export async function scheduleRoutes(app, options = {}) {
   app.post('/api/schedules/:id/accept', async (request, reply) => {
     try {
       const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
       const body =
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
           ? request.body
@@ -154,4 +167,11 @@ export async function scheduleRoutes(app, options = {}) {
       return sendError(app, reply, error)
     }
   })
+
+  const reminderService =
+    options.reminderService ??
+    (database ? new ReminderService({ database, now: options.now }) : null)
+  if (reminderService) {
+    await reminderRoutes(app, { service: reminderService, ownerOf })
+  }
 }

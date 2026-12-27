@@ -16,26 +16,70 @@ const MINUTE_MS = 60_000
 export class MemoryScheduleRepository {
   constructor() {
     this.records = new Map()
+    this.outbox = []
   }
 
   get(id) {
-    return this.records.get(id) ?? null
+    const record = this.records.get(id)
+    return record ? structuredClone(record) : null
   }
 
   findByOwnerWeek(owner, week) {
     for (const record of this.records.values()) {
-      if (record.owner === owner && record.week === week) return record
+      if (record.owner === owner && record.week === week) return structuredClone(record)
     }
     return null
   }
 
-  save(record) {
-    this.records.set(record.id, record)
-    return record
+  create(record) {
+    if (this.records.has(record.id)) return false
+    if (this.findByOwnerWeek(record.owner, record.week)) return false
+    this.records.set(record.id, structuredClone(record))
+    return true
+  }
+
+  save(record, { expectedVersion, expectedStatus = 'DRAFT' } = {}) {
+    const current = this.records.get(record.id)
+    if (
+      !current ||
+      current.owner !== record.owner ||
+      current.status !== expectedStatus ||
+      current.version !== expectedVersion
+    ) {
+      return null
+    }
+    const stored = structuredClone(record)
+    this.records.set(record.id, stored)
+    return structuredClone(stored)
+  }
+
+  acceptWithOutbox(record, eventPayload) {
+    const current = this.records.get(record.id)
+    if (
+      !current ||
+      current.owner !== record.owner ||
+      current.status !== 'DRAFT' ||
+      current.version !== record.version
+    ) {
+      return { applied: false }
+    }
+    const stored = structuredClone(record)
+    const eventKey = `schedule.accepted:${record.id}:${record.version}`
+    if (!this.outbox.some(event => event.eventKey === eventKey)) {
+      this.outbox.push({
+        eventKey,
+        aggregateId: record.id,
+        eventType: 'schedule.accepted',
+        payload: structuredClone(eventPayload),
+      })
+    }
+    this.records.set(record.id, stored)
+    return { applied: true, record: structuredClone(stored) }
   }
 
   clear() {
     this.records.clear()
+    this.outbox.length = 0
   }
 }
 
@@ -216,7 +260,7 @@ export class ScheduleService {
       availability,
       now: nowIso,
     })
-    const existing = this.repository.findByOwnerWeek(owner, normalized.week)
+    const existing = await this.repository.findByOwnerWeek(owner, normalized.week)
     if (existing) {
       throw new ScheduleError('SCHEDULE_EXISTS', '该周已有排期草稿或生效计划', 409, {
         scheduleId: existing.id,
@@ -248,12 +292,20 @@ export class ScheduleService {
       current: snapshot,
       history: [snapshot],
     }
-    this.repository.save(record)
+    const created = await this.repository.create(record)
+    if (!created) {
+      const existing = await this.repository.findByOwnerWeek(owner, normalized.week)
+      throw new ScheduleError('SCHEDULE_EXISTS', '该周已有排期草稿或生效计划', 409, {
+        scheduleId: existing?.id ?? null,
+        week: normalized.week,
+        status: existing?.status ?? null,
+      })
+    }
     return toView(record, record.current)
   }
 
-  get(owner, id, { version } = {}) {
-    const record = this.repository.get(id)
+  async get(owner, id, { version } = {}) {
+    const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
     }
@@ -273,7 +325,7 @@ export class ScheduleService {
   }
 
   async patch(owner, id, body = {}) {
-    const record = this.repository.get(id)
+    const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
     }
@@ -391,6 +443,7 @@ export class ScheduleService {
       summary = result.summary
     }
 
+    const next = structuredClone(record)
     const nextVersion = record.version + 1
     const snapshot = {
       version: nextVersion,
@@ -400,37 +453,128 @@ export class ScheduleService {
       summary,
       createdAt: nowIso,
     }
-    record.history.push(snapshot)
-    record.version = nextVersion
-    record.current = snapshot
-    record.updatedAt = nowIso
-    this.repository.save(record)
-    return toView(record, snapshot)
+    next.history.push(snapshot)
+    next.version = nextVersion
+    next.current = snapshot
+    next.updatedAt = nowIso
+    const saved = await this.repository.save(next, {
+      expectedVersion: record.version,
+      expectedStatus: 'DRAFT',
+    })
+    if (!saved) {
+      // 读取之后可能有接受或别的编辑先提交：重新读取用于返回准确的冲突信息，
+      // 不把失败写入的 v(next) 当成成功结果。
+      const latest = await this.repository.get(id)
+      if (!latest || latest.owner !== owner) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+      }
+      if (latest.status !== 'DRAFT') {
+        throw new ScheduleError('SCHEDULE_NOT_EDITABLE', '只有草稿可以调整', 409, {
+          status: latest.status,
+          currentVersion: latest.version,
+        })
+      }
+      throw new ScheduleError('VERSION_CONFLICT', '草稿版本已变化，请刷新后重试', 409, {
+        currentVersion: latest.version,
+        providedVersion: record.version,
+      })
+    }
+    return toView(saved, saved.current)
   }
 
   async accept(owner, id, body = {}) {
-    const record = this.repository.get(id)
+    const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
     }
     if (!Number.isInteger(body.version)) {
       throw new ScheduleError('VALIDATION_ERROR', 'version 必须是整数', 400, { field: 'version' })
     }
-    // 同版本重复接受视为幂等成功；版本不一致一律冲突。
+    // D10/SRS 的并发语义：同版本并发接受只能有一个成功，其余均返回 409。
     if (record.status === 'ACTIVE') {
-      if (body.version === record.version) return toView(record, record.current)
-      throw new ScheduleError('VERSION_CONFLICT', '草稿版本已变化，请刷新后重试', 409, {
+      throw new ScheduleError('SCHEDULE_ALREADY_ACCEPTED', '该排期已接受，请勿重复提交', 409, {
+        status: record.status,
         currentVersion: record.version,
-        providedVersion: body.version,
+      })
+    }
+    if (record.status !== 'DRAFT') {
+      throw new ScheduleError('SCHEDULE_NOT_EDITABLE', '只有草稿可以接受', 409, {
+        status: record.status,
       })
     }
     requireVersion(record, body.version)
 
     const nowIso = new Date(this.clockNowMs(body.now)).toISOString()
-    record.status = 'ACTIVE'
-    record.acceptedAt = nowIso
-    record.updatedAt = nowIso
-    this.repository.save(record)
-    return toView(record, record.current)
+    const candidate = structuredClone(record)
+    candidate.status = 'ACTIVE'
+    candidate.acceptedAt = nowIso
+    candidate.updatedAt = nowIso
+
+    const eventPayload = {
+      scheduleId: candidate.id,
+      owner: candidate.owner,
+      week: candidate.week,
+      version: candidate.version,
+      acceptedAt: nowIso,
+      items: candidate.current.items.map(item => ({
+        id: item.id,
+        taskId: item.taskId,
+        assignmentId: item.assignmentId,
+        course: item.course,
+        title: item.title,
+        start: item.start,
+        end: item.end,
+        minutes: item.minutes,
+        locked: item.locked === true,
+      })),
+    }
+
+    if (typeof this.repository.acceptWithOutbox === 'function') {
+      const result = await this.repository.acceptWithOutbox(candidate, eventPayload)
+      if (result && result.applied === false) {
+        const latest = await this.repository.get(id)
+        if (!latest || latest.owner !== owner) {
+          throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
+        }
+        if (latest.status === 'ACTIVE') {
+          throw new ScheduleError('SCHEDULE_ALREADY_ACCEPTED', '该排期已接受，请勿重复提交', 409, {
+            status: latest.status,
+            currentVersion: latest.version,
+          })
+        }
+        if (latest.status !== 'DRAFT') {
+          throw new ScheduleError('SCHEDULE_NOT_EDITABLE', '只有草稿可以接受', 409, {
+            status: latest.status,
+            currentVersion: latest.version,
+          })
+        }
+        throw new ScheduleError('VERSION_CONFLICT', '草稿版本已变化，请刷新后重试', 409, {
+          currentVersion: latest.version,
+          providedVersion: body.version,
+        })
+      }
+      const saved = result?.record ?? candidate
+      return toView(saved, saved.current)
+    }
+
+    // 兼容没有 Outbox 内存端口：仍以同一乐观锁条件保存，绝不无条件覆盖。
+    const saved = await this.repository.save(candidate, {
+      expectedVersion: record.version,
+      expectedStatus: 'DRAFT',
+    })
+    if (!saved) {
+      const latest = await this.repository.get(id)
+      if (latest?.owner === owner && latest.status === 'ACTIVE') {
+        throw new ScheduleError('SCHEDULE_ALREADY_ACCEPTED', '该排期已接受，请勿重复提交', 409, {
+          status: latest.status,
+          currentVersion: latest.version,
+        })
+      }
+      throw new ScheduleError('VERSION_CONFLICT', '草稿状态已变化，请刷新后重试', 409, {
+        currentVersion: latest?.version ?? null,
+        providedVersion: body.version,
+      })
+    }
+    return toView(saved, saved.current)
   }
 }
