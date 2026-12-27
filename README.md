@@ -1,5 +1,5 @@
 # 智能作业排期与提醒助手
-
+- 已经发出的请求可以正常完成。如果投递期间关闭提醒或更换提前量，失败后只保留日志并停用旧实例。每次选择备用通道前，Worker 按设置、提醒的顺序加行锁，读取最新规则并在事务结束后调用网关。
 把课程作业说明转成可核对的任务，根据空闲时段生成排期草稿，学生接受后按已生效计划持久化提醒。项目包含 Web、API 和独立 Worker；PostgreSQL 是业务事实来源，Redis / BullMQ 负责可靠投递。
 
 ## 本地启动
@@ -106,6 +106,8 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 - 读取规则使用 `reminder_settings` 行锁（`SELECT ... FOR UPDATE`）与设置更新事务串行化：如果定时扫描已读取旧规则，设置更新会等待扫描提交后再对账，旧规则扫描不会在设置更新后插入旧的 Web Push/Email 重复提醒。
 
 启动升级迁移：`openDatabase()` 在建表后、处理任何请求前运行 `schema_migrations` 内的幂等迁移。`2026-12-27-reminder-canonical-dedupe` 把旧版带 `scheduleId/scheduleVersion` 的 `dedupe_key` 规范化为当前业务键：旧 `DELIVERED` 行不会重新生成 PENDING，旧 PENDING 行保留原 reminder id 和 Outbox 继续投递；如果旧版本已产生重复行，则优先保留已投递行，其余 PENDING 置 `MUTED` 并删除其 Outbox，重复的终态历史行用 `superseded:<id>` 键保留。`2026-12-27-reminder-split-retry-and-quiet` 把旧数据中单一的 `next_attempt_at` 按 attempts 回填为 `retry_at`/`quiet_until`。迁移与迁移记录同事务提交，重复启动不重复执行。
+
+后续迁移 `reminder-recover-retired-and-quiet-v1` 也适用于已执行上述迁移的数据库。旧版规则停用会删除 Outbox，主动静音会保留它。迁移只处理缺失事件、设置有修改记录、去重键规范且没有重复实例的旧静音行。若旧失败记录在退避到期后又被免打扰推迟，迁移会核对失败日志、更新时间和免打扰结束时间。无法确认原因时保留原静音或退避。
 
 | 接口 | 说明 |
 | --- | --- |

@@ -1018,3 +1018,45 @@ test('失败重试遇到免打扰后：关闭免打扰立即清除 quiet_until �
   assert.equal(delivered.status, 'delivered')
   assert.equal(calls.length, 2)
 })
+
+test('关闭在途任务提醒后，失败只记一次，旧任务不能重试或降级', async t => {
+  const { database, owner, reminderService, reminders } = await activateAndScan(t)
+  const task = reminders.find(r => r.kind === 'task_start')
+  reminderService.now = () => new Date(task.triggerAt)
+  const { calls, notifiers } = createNotifiers({
+    async webpush() {
+      await reminderService.updateSettings(owner, { startLeadMinutes: null })
+      throw new Error('503')
+    },
+  })
+  const delivery = new DeliveryService({ database, notifiers })
+  const result = await delivery.deliver(task.id, { now: task.triggerAt })
+  assert.equal(result.status, 'superseded')
+  assert.equal(result.reminder.attempts, 1)
+  assert.equal((await delivery.deliver(task.id, { now: task.referenceAt })).status, 'superseded')
+  assert.equal(calls.length, 1)
+  const events = await database.query('SELECT id FROM outbox WHERE aggregate_id = $1', [task.id])
+  assert.equal(events.rows.length, 0)
+  const logs = await database.query('SELECT outcome FROM reminder_deliveries WHERE reminder_id = $1', [task.id])
+  assert.deepEqual(logs.rows, [{ outcome: 'retryable_failure' }])
+})
+
+test('已选择备用邮件后改为仅站内，下一次发送重新读取策略', async t => {
+  const { database, owner, reminderService, reminders } = await activateAndScan(t)
+  const target = reminders.find(r => r.kind === 'deadline')
+  reminderService.now = () => new Date(target.triggerAt)
+  const { calls, notifiers } = createNotifiers({
+    async webpush() { throw new ChannelError('410', { retryable: false }) },
+  })
+  class SwitchBeforeFallback extends DeliveryService {
+    async recordFailure(...args) {
+      const result = await super.recordFailure(...args)
+      await reminderService.updateSettings(owner, { channels: ['in_app'] })
+      return result
+    }
+  }
+  const delivery = new SwitchBeforeFallback({ database, notifiers })
+  const result = await delivery.deliver(target.id, { now: target.triggerAt })
+  assert.equal(result.deliveredChannel, 'in_app')
+  assert.deepEqual(calls.map(call => call.channel), ['webpush', 'in_app'])
+})

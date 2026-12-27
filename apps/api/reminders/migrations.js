@@ -1,4 +1,5 @@
-import { canonicalReminderDedupeKey } from './rule.js'
+import { canonicalReminderDedupeKey, deferForQuietHours } from './rule.js'
+import { ReminderService } from './service.js'
 
 export const REMINDER_DEDUPE_MIGRATION = '2026-12-27-reminder-canonical-dedupe'
 export const REMINDER_TIMING_MIGRATION = '2026-12-27-reminder-split-retry-and-quiet'
@@ -141,16 +142,89 @@ async function runTimingMigration(database) {
   })
 }
 
+export const REMINDER_POLICY_MIGRATION = 'reminder-recover-retired-and-quiet-v1'
+
+// 单独认领，兼容已经执行过 split-retry-and-quiet 的数据库。
+async function recoverLegacyPolicy(database) {
+  return database.transaction(async tx => {
+    const claimed = await tx.query(
+      `INSERT INTO schema_migrations (name) VALUES ($1)
+       ON CONFLICT (name) DO NOTHING RETURNING name`,
+      [REMINDER_POLICY_MIGRATION],
+    )
+    if (!claimed.rows.length) return { applied: false, changed: 0 }
+
+    // 旧版主动静音保留 Outbox，规则停用会删除它。跳过去重归档、同一实例
+    // 的重复行和缺少设置变更证据的行，避免恢复主动静音或重复投递。
+    const retired = await tx.query(
+      `SELECT r.* FROM reminders r JOIN reminder_settings s ON s.owner_id = r.owner_id
+       WHERE r.status = 'MUTED' AND s.version > 1 AND r.next_attempt_at IS NULL
+         AND r.delivered_at IS NULL AND r.lease_until IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM outbox o WHERE o.aggregate_type = 'reminder' AND o.aggregate_id = r.id
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM reminders d WHERE d.id <> r.id AND d.owner_id = r.owner_id
+             AND d.kind = r.kind AND d.reference_at = r.reference_at AND d.lead_minutes = r.lead_minutes
+             AND ((r.kind = 'deadline' AND d.assignment_id = r.assignment_id)
+               OR (r.kind = 'task_start' AND d.item_id = r.item_id AND d.task_id = r.task_id))
+         )
+       ORDER BY r.owner_id FOR UPDATE OF r`,
+    )
+    const owners = new Set()
+    let changed = 0
+    for (const row of retired.rows) {
+      if (canonicalReminderDedupeKey(row) !== row.dedupe_key) continue
+      await tx.query("UPDATE reminders SET status = 'SUPERSEDED' WHERE id = $1", [row.id])
+      owners.add(row.owner_id)
+      changed++
+    }
+
+    // 旧版只有一个延期时间。只有上一次失败之后确实再次进入了免打扰，
+    // 且延期时间与窗口结束完全吻合，才认定退避已到期。其余情况保留原退避。
+    const deferred = await tx.query(
+      `SELECT r.id, r.updated_at, r.next_attempt_at, s.settings
+       FROM reminders r JOIN reminder_settings s ON s.owner_id = r.owner_id
+       WHERE r.status = 'PENDING' AND r.attempts > 0 AND r.quiet_until IS NULL
+         AND r.retry_at = r.next_attempt_at AND r.next_attempt_at > r.updated_at
+         AND r.lease_until IS NULL
+         AND (SELECT MAX(d.attempted_at) FROM reminder_deliveries d
+              WHERE d.reminder_id = r.id AND d.outcome = 'retryable_failure') < r.updated_at
+       FOR UPDATE OF r`,
+    )
+    for (const row of deferred.rows) {
+      const end = deferForQuietHours(row.updated_at, row.settings.quietHours)
+      if (end.getTime() !== new Date(row.next_attempt_at).getTime()) continue
+      await tx.query(
+        'UPDATE reminders SET quiet_until = next_attempt_at, retry_at = updated_at WHERE id = $1',
+        [row.id],
+      )
+      changed++
+    }
+
+    // 若升级前已重新启用该规则，立即复用原 ID 并恢复 Outbox，无需再改一次设置。
+    const service = new ReminderService({ database })
+    const now = new Date()
+    for (const owner of owners) {
+      const { settings } = await service.ensureSettings(tx, owner, now.toISOString())
+      await service.reconcileForSettings(tx, owner, settings, now)
+    }
+    return { applied: true, changed }
+  })
+}
+
 export async function runReminderMigrations(database) {
   const dedupe = await runDedupeMigration(database)
   const timing = await runTimingMigration(database)
+  const policy = await recoverLegacyPolicy(database)
   return {
     ...dedupe,
-    applied: dedupe.applied || timing.applied,
+    applied: dedupe.applied || timing.applied || policy.applied,
     scanned: dedupe.scanned ?? 0,
-    changed: (dedupe.changed ?? 0) + timing.changed,
+    changed: (dedupe.changed ?? 0) + timing.changed + policy.changed,
     muted: dedupe.muted ?? 0,
     duplicateGroups: dedupe.duplicateGroups ?? 0,
     timing,
+    policy,
   }
 }

@@ -8,6 +8,7 @@ import { openDatabase } from './database.js'
 import { DeliveryService } from './reminders/delivery.js'
 import {
   REMINDER_DEDUPE_MIGRATION,
+  REMINDER_POLICY_MIGRATION,
   runReminderMigrations,
 } from './reminders/migrations.js'
 import { canonicalReminderDedupeKey } from './reminders/rule.js'
@@ -317,6 +318,64 @@ test('旧重复数据迁移：已投递优先保留，旧 PENDING 重复行置 M
   assert.equal((await reminderService.list(owner)).filter(item => item.status === 'PENDING').length, 0)
   assert.equal((await delivery.deliver(duplicateId, { now: reminder.triggerAt })).status, 'muted')
   assert.equal(calls.length, 1)
+})
+
+test('升级区分旧规则停用与主动静音，恢复原 ID 与事件且迁移可重复启动', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const off = await setupSingleDeadline(database)
+  const muted = await setupSingleDeadline(database)
+  for (const { owner, reminder, reminderService } of [off, muted]) {
+    await reminderService.mute(owner, reminder.id)
+    await reminderService.updateSettings(owner, { leadMinutes: [1440] })
+  }
+  // 旧版规则停用会删除事件，主动静音则保留。
+  await database.query('DELETE FROM outbox WHERE aggregate_id = $1', [off.reminder.id])
+  await database.query('DELETE FROM schema_migrations WHERE name = $1', [REMINDER_POLICY_MIGRATION])
+  assert.equal((await runReminderMigrations(database)).policy.changed, 1)
+  assert.equal((await runReminderMigrations(database)).applied, false)
+  for (const { owner, reminder, reminderService } of [off, muted]) {
+    await reminderService.updateSettings(owner, { leadMinutes: [60] })
+    const target = (await reminderService.list(owner)).find(row => row.id === reminder.id)
+    assert.equal(target.status, owner === off.owner ? 'PENDING' : 'MUTED')
+  }
+  const events = await database.query('SELECT id FROM outbox WHERE aggregate_id = $1', [off.reminder.id])
+  assert.equal(events.rows.length, 1)
+})
+
+test('升级旧版叠加延期，保留真正的退避，仅修复曾经到期的免打扰延期', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const quietHours = { start: '22:00', end: '08:00', timeZone: 'Asia/Shanghai' }
+  const retry = await setupSingleDeadline(database)
+  const quiet = await setupSingleDeadline(database)
+  const first = '2027-02-11T13:59:00Z'
+  const due = '2027-02-11T14:00:00Z'
+  const morning = '2027-02-12T00:00:00Z'
+  for (const { owner, reminder, reminderService } of [retry, quiet]) {
+    await reminderService.updateSettings(owner, { quietHours })
+    const { notifiers } = createNotifiers()
+    notifiers.set('webpush', { async send() { throw new Error('503') } })
+    const delivery = new DeliveryService({ database, notifiers, retryBaseMs: 60000 })
+    assert.equal((await delivery.deliver(reminder.id, { now: first })).status, 'retry')
+    if (owner === quiet.owner) {
+      assert.equal((await delivery.deliver(reminder.id, { now: due })).status, 'deferred')
+    }
+    // 模拟旧迁移已经把 next_attempt_at 统一写入 retry_at 的状态。
+    await database.query(
+      'UPDATE reminders SET retry_at = $2, next_attempt_at = $2, quiet_until = NULL WHERE id = $1',
+      [reminder.id, morning],
+    )
+  }
+  await database.query('DELETE FROM schema_migrations WHERE name = $1', [REMINDER_POLICY_MIGRATION])
+  assert.equal((await runReminderMigrations(database)).policy.changed, 1)
+  const now = new Date('2027-02-11T14:05:00Z')
+  for (const { owner, reminderService } of [retry, quiet]) {
+    reminderService.now = () => now
+    await reminderService.updateSettings(owner, { quietHours: null })
+    const [row] = await reminderService.list(owner)
+    assert.equal(row.nextAttemptAt, owner === quiet.owner ? now.toISOString() : new Date(morning).toISOString())
+  }
 })
 
 test('中间版本重复数据迁移：旧 DELIVERED 与新格式 PENDING 碰撞时保留已投递、清理新 PENDING 及 Outbox', async t => {

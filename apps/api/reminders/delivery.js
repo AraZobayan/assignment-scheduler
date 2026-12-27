@@ -114,8 +114,11 @@ function parseChannels(row) {
   return Array.isArray(row.channels) ? row.channels : JSON.parse(row.channels)
 }
 
-function sameChannelList(left, right) {
-  return left.length === right.length && left.every((value, index) => value === right[index])
+function ruleEnabled(row, settings) {
+  if (!settings) return true
+  return row.kind === 'task_start'
+    ? settings.startLeadMinutes === row.lead_minutes
+    : settings.leadMinutes.includes(row.lead_minutes)
 }
 
 function statusResult(row, reminderId) {
@@ -206,6 +209,111 @@ export class DeliveryService {
     )
   }
 
+  // 与设置更新保持相同锁序。锁只覆盖数据库决策，网关请求始终在事务外。
+  async lockedPolicy(tx, claimed) {
+    const settings = await tx.query(
+      'SELECT settings FROM reminder_settings WHERE owner_id = $1 FOR UPDATE',
+      [claimed.owner_id],
+    )
+    const { rows } = await tx.query(
+      `SELECT * FROM reminders
+       WHERE id = $1 AND status = 'PENDING' AND lease_until = $2 FOR UPDATE`,
+      [claimed.id, claimed.lease_until],
+    )
+    return { row: rows[0], settings: settings.rows[0]?.settings }
+  }
+
+  async retire(tx, row, nowIso, failure = null) {
+    const { rows } = await tx.query(
+      `UPDATE reminders
+       SET status = 'SUPERSEDED', lease_until = NULL, updated_at = $2,
+           attempts = attempts + $3, last_error = COALESCE($4, last_error)
+       WHERE id = $1 RETURNING *`,
+      [row.id, nowIso, failure ? 1 : 0, failure?.message ?? null],
+    )
+    await tx.query(
+      "DELETE FROM outbox WHERE aggregate_type = 'reminder' AND aggregate_id = $1",
+      [row.id],
+    )
+    return statusResult(rows[0], row.id)
+  }
+
+  // 每次发送（包括降级）都从已提交的策略重新选取通道，避免沿用上次请求的快照。
+  async prepareAttempt(claimed, nowDate) {
+    return this.database.transaction(async tx => {
+      const { row, settings } = await this.lockedPolicy(tx, claimed)
+      if (!row) return null
+      const nowIso = nowDate.toISOString()
+      if (!ruleEnabled(row, settings)) return this.retire(tx, row, nowIso)
+      const until = deferForQuietHours(nowDate, settings?.quietHours)
+      if (until > nowDate) {
+        const retryAt = new Date(Math.max(until.getTime(), Date.parse(row.retry_at) || 0)).toISOString()
+        const { rows } = await tx.query(
+          `UPDATE reminders
+           SET quiet_until = $2, next_attempt_at = $3, lease_until = NULL, updated_at = $4
+           WHERE id = $1 RETURNING *`,
+          [row.id, until.toISOString(), retryAt, nowIso],
+        )
+        return {
+          status: 'deferred', reminderId: row.id, retryAt,
+          reason: 'quiet_hours', reminder: reminderView(rows[0]),
+        }
+      }
+      const channelIndex = Number(row.channel_index)
+      const channel = parseChannels(row)[channelIndex]
+      if (!channel) throw new Error('提醒的通知通道索引无效')
+      const { rows } = await tx.query(
+        `SELECT COALESCE(MAX(attempt_no), 0) AS max_attempt
+         FROM reminder_deliveries WHERE reminder_id = $1 AND channel = $2`,
+        [row.id, channel],
+      )
+      return { reminder: row, channel, channelIndex, attemptNo: Number(rows[0].max_attempt) + 1 }
+    })
+  }
+
+  async recordFailure(claimed, channel, attemptNo, failure, nowDate) {
+    return this.database.transaction(async tx => {
+      const { row, settings } = await this.lockedPolicy(tx, claimed)
+      if (!row) return null
+      const reminderId = row.id
+      const nowIso = nowDate.toISOString()
+      const retryable = failure.retryable !== false
+      await this.logAttempt(tx, {
+        reminderId, channel, attemptNo,
+        outcome: retryable ? 'retryable_failure' : 'permanent_failure',
+        error: failure.message,
+        attemptedAt: nowIso,
+      })
+      if (!ruleEnabled(row, settings)) return this.retire(tx, row, nowIso, failure)
+
+      const channels = parseChannels(row)
+      const index = Number(row.channel_index)
+      const retry = retryable && attemptNo < this.maxAttempts
+      // 若用户在请求期间切换了主通道，保留新索引，不能再跳过新主通道。
+      const nextIndex = retry || channels[index] !== channel ? index : index + 1
+      const exhausted = nextIndex >= channels.length
+      const retryAt = retry
+        ? new Date(nowDate.getTime() + Math.min(this.retryBaseMs * 2 ** (attemptNo - 1), 3_600_000)).toISOString()
+        : null
+      const { rows } = await tx.query(
+        `UPDATE reminders SET attempts = attempts + 1, last_error = $2, updated_at = $3,
+            status = $4, channel_index = $5, retry_at = $6, quiet_until = NULL,
+            next_attempt_at = $7, lease_until = $8
+         WHERE id = $1 RETURNING *`,
+        [
+          reminderId, failure.message, nowIso, exhausted ? 'FAILED' : 'PENDING',
+          exhausted ? index : nextIndex, retryAt, exhausted ? null : retryAt ?? nowIso,
+          exhausted || retry ? null : row.lease_until,
+        ],
+      )
+      if (exhausted) {
+        return { status: 'failed', reminderId, error: failure.message, reminder: reminderView(rows[0]) }
+      }
+      if (retry) return { status: 'retry', reminderId, channel, retryAt, error: failure.message }
+      return { status: 'advance' }
+    })
+  }
+
   /**
    * 处理一次 reminder.created 事件。状态迁移、重试计数与投递日志均持久化。
    * 外部调用不在数据库事务内；若进程在“通道已接受、数据库未落盘”之间崩溃，
@@ -231,51 +339,12 @@ export class DeliveryService {
       return this.notClaimedResult(await this.read(reminderId), nowDate, reminderId)
     }
 
-    let reminder = claimed.rows[0]
     const claimedLease = leaseUntil
-    const currentNowIso = () => nowDate.toISOString()
-    // 提前量只决定“原定触发时刻”。实际领取/补发时若用户此刻正在免打扰，
-    // 仍须顺延到窗口结束，不能把历史触发时间当作立即发送的许可。
-    const { rows: settingRows } = await this.database.query(
-      'SELECT settings FROM reminder_settings WHERE owner_id = $1',
-      [reminder.owner_id],
-    )
-    const quietHours = settingRows[0]?.settings?.quietHours ?? null
-    if (quietHours) {
-      const deferredUntil = deferForQuietHours(nowDate, quietHours)
-      if (deferredUntil.getTime() > nowDate.getTime()) {
-        const retryMs = reminder.retry_at ? new Date(reminder.retry_at).getTime() : 0
-        const nextAttemptIso = new Date(
-          Math.max(deferredUntil.getTime(), retryMs),
-        ).toISOString()
-        const delayed = await this.database.query(
-          `UPDATE reminders
-           SET quiet_until = $2, next_attempt_at = $3, lease_until = NULL, updated_at = $4
-           WHERE id = $1 AND status = 'PENDING' AND lease_until = $5
-           RETURNING *`,
-          [reminderId, deferredUntil.toISOString(), nextAttemptIso, nowIso, claimedLease],
-        )
-        if (!delayed.rows[0]) return statusResult(await this.read(reminderId), reminderId)
-        return {
-          status: 'deferred',
-          reminderId,
-          retryAt: nextAttemptIso,
-          reason: 'quiet_hours',
-          reminder: reminderView(delayed.rows[0]),
-        }
-      }
-    }
-    let channelIndex = Number(reminder.channel_index) || 0
-    let channels = parseChannels(reminder)
-
-    while (channelIndex < channels.length) {
-      const channel = channels[channelIndex]
-      const counters = await this.database.query(
-        `SELECT COALESCE(MAX(attempt_no), 0) AS max_attempt
-         FROM reminder_deliveries WHERE reminder_id = $1 AND channel = $2`,
-        [reminderId, channel],
-      )
-      const attemptNo = Number(counters.rows[0]?.max_attempt ?? 0) + 1
+    while (true) {
+      const attempt = await this.prepareAttempt(claimed.rows[0], nowDate)
+      if (!attempt) return statusResult(await this.read(reminderId), reminderId)
+      if (attempt.status) return attempt
+      const { reminder, channel, channelIndex, attemptNo } = attempt
       let response
       let failure
       try {
@@ -296,26 +365,6 @@ export class DeliveryService {
         failure = asChannelError(error)
       }
 
-      let policySwitched = false
-      if (failure) {
-        // 外部调用期间可能改了通知通道。失败后、安排重试或降级前重新读取
-        // 数据库里的最新策略，不能继续使用本次领取时的旧通道快照。
-        const latest = await this.read(reminderId)
-        if (latest && latest.status === 'PENDING') {
-          const latestChannels = parseChannels(latest)
-          const latestIndex = Number(latest.channel_index) || 0
-          if (
-            latest.channel !== reminder.channel ||
-            !sameChannelList(latestChannels, channels)
-          ) {
-            reminder = latest
-            channels = latestChannels
-            channelIndex = latestIndex
-            policySwitched = channels[channelIndex] !== channel
-          }
-        }
-      }
-
       if (!failure) {
         const status = channelIndex === 0 ? 'DELIVERED' : 'FALLBACK_DELIVERED'
         const saved = await this.database.transaction(async tx => {
@@ -325,7 +374,7 @@ export class DeliveryService {
             attemptNo,
             outcome: 'accepted',
             providerMessageId: response?.providerMessageId ?? null,
-            attemptedAt: currentNowIso(),
+            attemptedAt: nowIso,
           })
           const { rows } = await tx.query(
             `UPDATE reminders
@@ -335,7 +384,7 @@ export class DeliveryService {
                  lease_until = NULL, updated_at = $4
              WHERE id = $1 AND status = 'PENDING' AND lease_until = $6
              RETURNING *`,
-            [reminderId, status, channelIndex, currentNowIso(), channel, claimedLease],
+            [reminderId, status, channelIndex, nowIso, channel, claimedLease],
           )
           return rows[0] ?? null
         })
@@ -348,135 +397,9 @@ export class DeliveryService {
         }
       }
 
-      const retryable = failure.retryable !== false
-      if (retryable && attemptNo < this.maxAttempts) {
-        const delayMs = Math.min(this.retryBaseMs * 2 ** (attemptNo - 1), 3_600_000)
-        const retryAt = new Date(nowDate.getTime() + delayMs)
-        const stillPending = await this.database.transaction(async tx => {
-          await this.logAttempt(tx, {
-            reminderId,
-            channel,
-            attemptNo,
-            outcome: 'retryable_failure',
-            error: failure.message,
-            attemptedAt: currentNowIso(),
-          })
-          const { rows } = await tx.query(
-            `UPDATE reminders
-             SET attempts = attempts + 1, last_error = $2, next_attempt_at = $3,
-                 retry_at = $3, quiet_until = NULL, lease_until = NULL, updated_at = $4
-             WHERE id = $1 AND status = 'PENDING' AND lease_until = $5
-             RETURNING id`,
-            [reminderId, failure.message, retryAt.toISOString(), currentNowIso(), claimedLease],
-          )
-          return rows[0] ?? null
-        })
-        if (!stillPending) return statusResult(await this.read(reminderId), reminderId)
-        return {
-          status: 'retry',
-          reminderId,
-          channel,
-          retryAt: retryAt.toISOString(),
-          error: failure.message,
-        }
-      }
-
-      const outcome = retryable ? 'retryable_failure' : 'permanent_failure'
-      if (policySwitched) {
-        const switched = await this.database.transaction(async tx => {
-          await this.logAttempt(tx, {
-            reminderId,
-            channel,
-            attemptNo,
-            outcome,
-            error: failure.message,
-            attemptedAt: currentNowIso(),
-          })
-          const { rows } = await tx.query(
-            `UPDATE reminders
-             SET channel_index = $2, attempts = attempts + 1, last_error = $3,
-                 next_attempt_at = $4, retry_at = NULL, quiet_until = NULL, updated_at = $4
-             WHERE id = $1 AND status = 'PENDING' AND lease_until = $5
-             RETURNING *`,
-            [reminderId, channelIndex, failure.message, currentNowIso(), claimedLease],
-          )
-          return rows[0] ?? null
-        })
-        if (!switched) return statusResult(await this.read(reminderId), reminderId)
-        reminder = switched
-        channelIndex = Number(switched.channel_index) || 0
-        channels = parseChannels(switched)
-        continue
-      }
-
-      const hasNextChannel = channelIndex + 1 < channels.length
-      if (hasNextChannel) {
-        const advanced = await this.database.transaction(async tx => {
-          await this.logAttempt(tx, {
-            reminderId,
-            channel,
-            attemptNo,
-            outcome,
-            error: failure.message,
-            attemptedAt: currentNowIso(),
-          })
-          const { rows } = await tx.query(
-            `UPDATE reminders
-             SET channel_index = $2, attempts = attempts + 1, last_error = $3,
-                 next_attempt_at = $4, retry_at = NULL, quiet_until = NULL, updated_at = $4
-             WHERE id = $1 AND status = 'PENDING' AND lease_until = $5
-             RETURNING *`,
-            [reminderId, channelIndex + 1, failure.message, currentNowIso(), claimedLease],
-          )
-          return rows[0] ?? null
-        })
-        if (!advanced) return statusResult(await this.read(reminderId), reminderId)
-        reminder = advanced
-        channelIndex += 1
-        continue
-      }
-
-      const failed = await this.database.transaction(async tx => {
-        await this.logAttempt(tx, {
-          reminderId,
-          channel,
-          attemptNo,
-          outcome,
-          error: failure.message,
-          attemptedAt: currentNowIso(),
-        })
-        const { rows } = await tx.query(
-          `UPDATE reminders
-           SET status = 'FAILED', attempts = attempts + 1, last_error = $2,
-               next_attempt_at = NULL, retry_at = NULL, quiet_until = NULL,
-               lease_until = NULL, updated_at = $3
-           WHERE id = $1 AND status = 'PENDING' AND lease_until = $4
-           RETURNING *`,
-          [reminderId, failure.message, currentNowIso(), claimedLease],
-        )
-        return rows[0] ?? null
-      })
-      if (!failed) return statusResult(await this.read(reminderId), reminderId)
-      return {
-        status: 'failed',
-        reminderId,
-        error: failure.message,
-        reminder: reminderView(failed),
-      }
+      const result = await this.recordFailure(reminder, channel, attemptNo, failure, nowDate)
+      if (!result) return statusResult(await this.read(reminderId), reminderId)
+      if (result.status !== 'advance') return result
     }
-
-    // 理论上 channels 至少包含 in_app；防御损坏数据导致索引越界。
-    const current = await this.read(reminderId)
-    if (current?.status === 'PENDING') {
-      await this.database.query(
-        `UPDATE reminders
-         SET status = 'FAILED', last_error = '没有可用通知通道',
-             next_attempt_at = NULL, retry_at = NULL, quiet_until = NULL,
-             lease_until = NULL, updated_at = $2
-         WHERE id = $1 AND status = 'PENDING' AND lease_until = $3`,
-        [reminderId, nowIso, claimedLease],
-      )
-    }
-    return statusResult(await this.read(reminderId), reminderId)
   }
 }
