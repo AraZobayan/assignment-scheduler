@@ -163,9 +163,9 @@ test('提醒设置：默认规则落库、部分更新跨实例持久化、规�
   assert.deepEqual(reread, updated)
   const allReminders = await context.reminderService.list(context.owner)
   const pending = allReminders.filter(reminder => reminder.status === 'PENDING')
-  // 旧 3 条因规则不再生效而保留为 MUTED 历史；新规则只多出 1 条顺延到 08:00 的 deadline。
+  // 旧 3 条因规则不再生效而保留为 SUPERSEDED 历史；新规则只多出 1 条顺延到 08:00 的 deadline。
   assert.equal(allReminders.length, 4)
-  assert.equal(allReminders.filter(reminder => reminder.status === 'MUTED').length, 3)
+  assert.equal(allReminders.filter(reminder => reminder.status === 'SUPERSEDED').length, 3)
   assert.equal(pending.length, 1)
   assert.equal(pending[0].kind, 'deadline')
   assert.equal(pending[0].leadMinutes, 90)
@@ -585,7 +585,7 @@ test('延期提醒增量更新：修改提前量/通道停用旧行并保留历�
   assert.equal(reminders.length, 2)
   assert.equal(pending.length, 1)
   assert.notEqual(pending[0].id, context.before.id)
-  assert.equal(old.status, 'MUTED')
+  assert.equal(old.status, 'SUPERSEDED')
   assert.equal(pending[0].leadMinutes, 10)
   assert.deepEqual(pending[0].channels, ['email', 'in_app'])
   assert.equal(pending[0].triggerAt, '2027-02-11T15:45:00.000Z')
@@ -659,13 +659,14 @@ test('设置更新不打断在途提醒：修改任务开始提前量时，投�
       reminder.kind === 'deadline' &&
       reminder.assignmentId === target.assignmentId &&
       reminder.leadMinutes === 60 &&
-      reminder.status !== 'MUTED',
+      reminder.status !== 'MUTED' &&
+      reminder.status !== 'SUPERSEDED',
   )
   assert.equal(matchingDeadlines.length, 1)
   assert.equal(matchingDeadlines[0].id, target.id)
 
   const oldTaskAfter = during.find(reminder => reminder.id === oldTaskStart.id)
-  assert.equal(oldTaskAfter.status, 'MUTED')
+  assert.equal(oldTaskAfter.status, 'SUPERSEDED')
   const newTaskStarts = during.filter(
     reminder => reminder.kind === 'task_start' && reminder.status === 'PENDING',
   )
@@ -759,7 +760,8 @@ test('设置增量对账：只改任务开始提前量时，截止提醒保留�
         reminder.kind === 'deadline' &&
         reminder.assignmentId === target.assignmentId &&
         reminder.leadMinutes === 60 &&
-        reminder.status !== 'MUTED',
+        reminder.status !== 'MUTED' &&
+        reminder.status !== 'SUPERSEDED',
     ).length,
     1,
   )
@@ -786,4 +788,233 @@ test('设置增量对账：只改任务开始提前量时，截止提醒保留�
     { outcome: 'accepted', count: 1 },
     { outcome: 'retryable_failure', count: 1 },
   ])
+})
+
+test('规则关闭后重新启用：SUPERSEDED 提醒恢复为 PENDING 并重建 Outbox，主动静音的 MUTED 不恢复', async t => {
+  const { database, owner, reminders } = await activateAndScan(t)
+  const original24 = reminders.find(
+    reminder => reminder.kind === 'deadline' && reminder.leadMinutes === 1440,
+  )
+  const originalTaskStart = reminders.find(reminder => reminder.kind === 'task_start')
+  assert.ok(original24)
+  assert.ok(originalTaskStart)
+  const updateNow = new Date('2027-02-08T00:10:00.000Z')
+  const settingsService = new ReminderService({
+    database,
+    now: () => updateNow,
+  })
+
+  // 24h → 1h：24h 提醒是规则停用（SUPERSEDED），不是用户静音。
+  await settingsService.updateSettings(owner, { leadMinutes: [60] })
+  let list = await settingsService.list(owner)
+  let retired24 = list.find(reminder => reminder.id === original24.id)
+  assert.equal(retired24.status, 'SUPERSEDED')
+  const outboxCount = async reminderId =>
+    (
+      await database.query(
+        `SELECT COUNT(*)::int AS count FROM outbox
+         WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
+        [reminderId],
+      )
+    ).rows[0].count
+  assert.equal(await outboxCount(original24.id), 0)
+
+  // 1h → 24h：恢复原 reminder 记录和可投递 Outbox。
+  await settingsService.updateSettings(owner, { leadMinutes: [1440] })
+  list = await settingsService.list(owner)
+  const revived24 = list.find(reminder => reminder.id === original24.id)
+  assert.equal(revived24.status, 'PENDING')
+  assert.equal(revived24.leadMinutes, 1440)
+  assert.equal(await outboxCount(original24.id), 1)
+  assert.equal(
+    list.filter(
+      reminder =>
+        reminder.kind === 'deadline' &&
+        reminder.leadMinutes === 1440 &&
+        reminder.status === 'PENDING',
+    ).length,
+    1,
+  )
+
+  // 任务开始提醒同样可关闭后重新启用，并保留原 reminder ID。
+  await settingsService.updateSettings(owner, { startLeadMinutes: null })
+  list = await settingsService.list(owner)
+  assert.equal(list.find(reminder => reminder.id === originalTaskStart.id).status, 'SUPERSEDED')
+  assert.equal(await outboxCount(originalTaskStart.id), 0)
+  await settingsService.updateSettings(owner, { startLeadMinutes: 10 })
+  list = await settingsService.list(owner)
+  const revivedTask = list.find(reminder => reminder.id === originalTaskStart.id)
+  assert.equal(revivedTask.status, 'PENDING')
+  assert.equal(revivedTask.leadMinutes, 10)
+  assert.equal(await outboxCount(originalTaskStart.id), 1)
+  assert.equal((await settingsService.scan({ now: updateNow })).created, 0)
+
+  // 用户主动静音仍是 MUTED；规则关闭再开启不能把用户静音覆盖回 PENDING。
+  await settingsService.mute(owner, revived24.id)
+  await settingsService.updateSettings(owner, { leadMinutes: [60] })
+  await settingsService.updateSettings(owner, { leadMinutes: [1440] })
+  list = await settingsService.list(owner)
+  assert.equal(list.find(reminder => reminder.id === original24.id).status, 'MUTED')
+  assert.equal(
+    list.filter(
+      reminder =>
+        reminder.kind === 'deadline' &&
+        reminder.leadMinutes === 1440 &&
+        reminder.status === 'PENDING',
+    ).length,
+    0,
+  )
+  assert.equal((await settingsService.scan({ now: updateNow })).created, 0)
+})
+
+test('投递失败后应用最新通道：Web Push 在途时改为仅 Email，下一次重试使用 Email 并成功', async t => {
+  const { database, owner, reminders } = await activateAndScan(t)
+  const target = reminders.find(
+    reminder => reminder.kind === 'deadline' && reminder.leadMinutes === 60,
+  )
+  assert.ok(target)
+  let releaseSend
+  const sendGate = new Promise(resolve => {
+    releaseSend = resolve
+  })
+  let signalEntered
+  const sendEntered = new Promise(resolve => {
+    signalEntered = resolve
+  })
+  const { notifiers, calls } = createNotifiers({
+    webpush: async reminder => {
+      if (reminder.id === target.id) {
+        signalEntered()
+        await sendGate
+        throw new Error('webpush failed after policy changed')
+      }
+      return { accepted: true, providerMessageId: 'push-ok' }
+    },
+  })
+  const delivery = new DeliveryService({
+    database,
+    notifiers,
+    maxAttempts: 3,
+    retryBaseMs: 60_000,
+  })
+  const firstPromise = delivery.deliver(target.id, { now: target.triggerAt })
+  await sendEntered
+
+  const settingsService = new ReminderService({
+    database,
+    now: () => new Date(Date.parse(target.triggerAt) + 1000),
+  })
+  await settingsService.updateSettings(owner, { channels: ['email'] })
+  const during = (
+    await database.query('SELECT * FROM reminders WHERE id = $1', [target.id])
+  ).rows[0]
+  assert.equal(during.status, 'PENDING')
+  assert.equal(during.channel, 'email')
+  assert.deepEqual(during.channels, ['email', 'in_app'])
+
+  releaseSend()
+  const first = await firstPromise
+  assert.equal(first.status, 'retry')
+  assert.equal(first.channel, 'webpush')
+  assert.equal(first.retryAt, '2027-02-10T15:00:00.000Z')
+  assert.deepEqual(calls.map(call => call.channel), ['webpush'])
+
+  const afterFailure = (await settingsService.list(owner)).find(
+    reminder => reminder.id === target.id,
+  )
+  assert.equal(afterFailure.status, 'PENDING')
+  assert.equal(afterFailure.attempts, 1)
+  assert.deepEqual(afterFailure.channels, ['email', 'in_app'])
+  assert.equal(afterFailure.retryAt, first.retryAt)
+  assert.equal(afterFailure.nextAttemptAt, first.retryAt)
+
+  const early = await delivery.deliver(target.id, {
+    now: new Date(Date.parse(target.triggerAt) + 2000).toISOString(),
+  })
+  assert.equal(early.status, 'deferred')
+  assert.equal(early.reason, 'retry_not_due')
+  assert.equal(calls.length, 1)
+
+  const second = await delivery.deliver(target.id, { now: first.retryAt })
+  assert.equal(second.status, 'delivered')
+  assert.equal(second.deliveredChannel, 'email')
+  assert.deepEqual(calls.map(call => call.channel), ['webpush', 'email'])
+})
+
+test('失败重试遇到免打扰后：关闭免打扰立即清除 quiet_until 并按 retry_at 重新到期', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const owner = randomUUID()
+  const scheduleService = new ScheduleService({
+    repository: new PgScheduleRepository(database),
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+  })
+  const input = makeInput()
+  input.assignments[0].dueAt = '2027-02-11T23:59'
+  const draft = await scheduleService.generate(owner, input, {
+    assignments: input.assignments,
+  })
+  await scheduleService.accept(owner, draft.id, { version: 1 })
+  let clockMs = Date.parse('2027-02-11T13:00:00.000Z')
+  const reminderService = new ReminderService({
+    database,
+    now: () => new Date(clockMs),
+  })
+  await reminderService.updateSettings(owner, {
+    leadMinutes: [120],
+    startLeadMinutes: null,
+    quietHours: { start: '22:00', end: '08:00', timeZone: 'Asia/Shanghai' },
+    channels: ['webpush'],
+  })
+  const [reminder] = await reminderService.list(owner)
+  assert.equal(reminder.triggerAt, '2027-02-11T13:59:00.000Z')
+
+  let shouldSucceed = false
+  const { notifiers, calls } = createNotifiers({
+    webpush: async () => {
+      if (!shouldSucceed) throw new Error('first attempt HTTP 503')
+      return { accepted: true, providerMessageId: 'push-ok' }
+    },
+  })
+  const delivery = new DeliveryService({
+    database,
+    notifiers,
+    maxAttempts: 3,
+    retryBaseMs: 60_000,
+  })
+  const first = await delivery.deliver(reminder.id, { now: reminder.triggerAt })
+  assert.equal(first.status, 'retry')
+  assert.equal(first.retryAt, '2027-02-11T14:00:00.000Z')
+  assert.equal(calls.length, 1)
+
+  const deferred = await delivery.deliver(reminder.id, {
+    now: '2027-02-11T14:00:00.000Z',
+  })
+  assert.equal(deferred.status, 'deferred')
+  assert.equal(deferred.reason, 'quiet_hours')
+  assert.equal(deferred.retryAt, '2027-02-12T00:00:00.000Z')
+  assert.equal(calls.length, 1)
+  const deferredRow = (
+    await database.query('SELECT * FROM reminders WHERE id = $1', [reminder.id])
+  ).rows[0]
+  assert.equal(deferredRow.attempts, 1)
+  assert.equal(new Date(deferredRow.retry_at).toISOString(), '2027-02-11T14:00:00.000Z')
+  assert.equal(new Date(deferredRow.quiet_until).toISOString(), '2027-02-12T00:00:00.000Z')
+  assert.equal(new Date(deferredRow.next_attempt_at).toISOString(), '2027-02-12T00:00:00.000Z')
+
+  clockMs = Date.parse('2027-02-11T14:05:00.000Z')
+  await reminderService.updateSettings(owner, { quietHours: null })
+  const [afterUpdate] = await reminderService.list(owner)
+  assert.equal(afterUpdate.status, 'PENDING')
+  assert.equal(afterUpdate.attempts, 1)
+  assert.equal(afterUpdate.retryAt, '2027-02-11T14:00:00.000Z')
+  assert.equal(afterUpdate.quietUntil, null)
+  assert.equal(afterUpdate.nextAttemptAt, '2027-02-11T14:05:00.000Z')
+
+  shouldSucceed = true
+  const delivered = await delivery.deliver(reminder.id, {
+    now: '2027-02-11T14:05:00.000Z',
+  })
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(calls.length, 2)
 })

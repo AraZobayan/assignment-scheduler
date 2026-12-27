@@ -92,7 +92,7 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
   - `channels` 中 `in_app` 自动保留在最后，作为最终兜底；
   - 生成稳定去重键和目标时刻，输出可直接落库的候选列表。
 - `reminders/service.js`：
-  - `getSettings / updateSettings` 将规则保存到 `reminder_settings`（settings JSONB + version）；规则更新按业务提醒 occurrence 做增量对账（第四轮最终方案，见第九节），不删除在途记录，也不清空失败日志与重试状态；
+  - `getSettings / updateSettings` 将规则保存到 `reminder_settings`（settings JSONB + version）；规则更新按业务提醒 occurrence 做增量对账（第五轮最终方案，见第十节），不删除在途记录，也不清空失败日志与重试状态；
   - `scan()` / `materializeSchedule()` 只读 ACTIVE 计划，在事务内写 `reminders` 与 `reminder.created` Outbox；`dedupe_key` 唯一，重复扫描 `ON CONFLICT DO NOTHING`；
   - `list / ack / mute`：owner 隔离；`ackedAt` 是独立字段，静音仅改状态为 `MUTED`。
 - 数据表（`reminders/schema.js`）：`reminder_settings`、`reminders`、`reminder_deliveries`。保存规则快照（channels JSON）、触发时刻、参考时刻、提前量、状态、尝试次数、下次重试时间、租约、投递通道、最后错误与确认时间。投递日志按 `(reminder_id, channel, attempt_no)` 唯一。
@@ -129,7 +129,7 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
   - `webpush` / `email` 是通用 JSON webhook 适配器（`REMINDER_WEBPUSH_URL` / `REMINDER_EMAIL_URL` 及可选 `_TOKEN`）；`in_app` 始终可用，作为最终兜底；
   - 每个通道对 408/429/5xx 或网络错误可重试（默认 3 次、指数退避，并把真实 `next_attempt_at` 作为 BullMQ 绝对延期时间）；其它 4xx 为永久失败，立即转下一通道；
   - 数据库领取条件校验 `next_attempt_at <= now`，未到期的旧队列任务不会被提前发送；
-  - 状态：`PENDING → DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`、`FAILED`（全通道失败）；`next_attempt_at`、`attempts`、`last_error`、`delivered_channel`、`delivered_at` 与日志都持久化；
+  - 状态：`PENDING → DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`（用户静音）、`SUPERSEDED`（规则停用，可恢复）、`FAILED`（全通道失败）；`retry_at`、`quiet_until`、`next_attempt_at`、`attempts`、`last_error`、`delivered_channel`、`delivered_at` 与日志都持久化；
   - 以 `lease_until` 租约领取；租约过期可被恢复扫描接管；
   - HTTP 请求带稳定 `Idempotency-Key`，但按设计只承诺至少一次，不把通道接受说成用户已读，也不承诺外部恰好一次。
 - Webhook 如未配置，该通道视为不可用并立即降级；这样本地无外部服务时仍能通过 `in_app` 看到真实状态 `FALLBACK_DELIVERED`。
@@ -144,8 +144,8 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 
 ### 测试与构建
 
-- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项；第三轮补 8 项升级/延期/时区回归测试；第四轮补 3 项在途/重试状态/旧队列任务测试。
-- `npm test`：54 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 56 项全部通过。
+- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项；第三轮补 8 项升级/延期/时区回归测试；第四轮补 3 项在途/重试状态/旧队列任务测试；第五轮补 3 项规则恢复/通道刷新/时间拆分测试及 1 项 PostgreSQL 并发测试。
+- `npm test`：57 项通过，PostgreSQL 可选 3 项跳过；设置 `TEST_DATABASE_URL` 后 60 项全部通过。
 - `npm run build`：`tsc --noEmit` 与 Vite 生产构建通过。
 - 已用 `docker compose up -d --wait` 启动真实 PostgreSQL 16 / Redis 7，运行 API + Worker 端到端：接受排期后 Worker 经 BullMQ 处理，未配置外部通道时两条即时提醒落为 `FALLBACK_DELIVERED` / `in_app`，一条未来提醒保持 `PENDING`。
 
@@ -234,6 +234,8 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 
 ## 九、第四轮审查反馈修复
 
+> 本节记录第四轮实现。第五轮又根据新审查修订了在途通道策略刷新、规则停用状态（`SUPERSEDED`）可恢复及 `retry_at`/`quiet_until` 独立计时，当前行为以第十节为准。
+
 ### 1. 设置更新改为按业务 occurrence 增量对账，不再整批删除 PENDING
 
 第三轮使用“删除该 owner 所有 PENDING → 扫描重建”的方案。新审查复现了严重竞态：
@@ -276,3 +278,59 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 真实 Redis/BullMQ 验证：要求 60 秒后重试的提醒，在首轮失败后 3.5 秒仍为 PENDING、attempts=1，Webhook 无提前调用；第四轮另将 `exponential delay=1000` 的旧任务加入真实 BullMQ 队列且数据库设置 `next_attempt_at=now+60s`，2.5 秒后 job 状态仍为 `delayed`、`job.delay≈59977ms`、`attemptsMade=0`、通知网关调用 0 次，reminder 仍为 PENDING、attempts=0、next_attempt_at 未改变。旧 delayed job 的 `promote()` 也已在真实 BullMQ 上验证 delayed→waiting。
 
 第四轮最终测试：默认 `npm test` **54 项通过、2 项 PostgreSQL 可选测试跳过**；设置 `TEST_DATABASE_URL` 后 **56 项全部通过**；`npm run build` 通过。真实 PostgreSQL 16 与 Redis 7 测试服务已在验证后清理。
+
+## 十、第五轮审查反馈修复
+
+### 1. 区分规则停用与用户静音，关闭后重新启用可恢复
+
+第四轮把所有不再需要的空闲 PENDING 直接置为 `MUTED`，因此“截止前 24h → 1h → 24h”或任务开始提醒关闭→重新开启时，原记录看起来和用户主动静音完全相同；终态 `MUTED` 又会阻止重新生成提醒。
+
+现在新增独立状态 `SUPERSEDED`（规则变更导致停用）：
+
+- `mute()` 仍只把用户主动静音的提醒置为 `MUTED`；`MUTED`、`DELIVERED`、`FALLBACK_DELIVERED`、`FAILED` 是阻止同一 occurrence 再生成的终态。
+- 规则变更不再需要的空闲 PENDING 改为 `SUPERSEDED`，删除它的 Outbox，但保留原 ID、attempts、失败日志以及 `retry_at`/`quiet_until`。
+- 后续设置重新启用同一 occurrence（如 24h 变回启用）时，`reconcileForSettings()` 找到 `SUPERSEDED` 行后**恢复原记录**：状态改回 PENDING、按当前规则更新通道/提前量/触发时间（保留原 attempts/日志，按 `retry_at` 重新计算有效时间），并重建 `reminder.created` Outbox、清空旧的 `dispatched_at/last_error`。测试同时验证同一 `deadline 24h` 和 `task_start` 的关闭→重新启用。
+- 已由用户主动 `MUTED` 的同 occurrence 仍被终态规则阻止，规则关闭再开启不会擅自恢复用户静音。
+
+### 2. 定时扫描与设置更新通过 settings 行锁串行化
+
+第四轮的 `scan()` 事务读取旧设置后，在写入提醒前可能被并发的 `updateSettings()` 抢先提交新通道，随后旧扫描继续把旧通道提醒写入，形成同一提醒的 Web Push 与 Email 两条记录。
+
+现在 `ReminderService.ensureSettings()` 在事务内使用 `SELECT * FROM reminder_settings WHERE owner_id = $1 FOR UPDATE`。`scan()`、`materializeSchedule()` 与 `updateSettings()` 都要先取得同一 owner 的 settings 行锁，再读取/计算/写入：
+
+- 扫描先取得锁：它用旧设置生成并提交提醒；设置更新必须等待，之后以最新设置对账，把刚写入的提醒原地改成新通道，不会产生第二条。
+- 设置更新先取得锁：扫描的 `SELECT ... FOR UPDATE` 在锁释放后返回最新行，按新规则计算，不会写入旧规则提醒。
+
+`apps/api/postgres.integration.test.js` 新增真实 PostgreSQL 16 并发测试：在 `insertPlanned()` 前暂停已读取旧 Web Push 设置的扫描事务；启动改为仅 Email 的 `updateSettings()`；确认设置更新在扫描提交前没有完成，释放扫描后最终只剩两条（两门样例作业各一条）Email `deadline lead60` 提醒，且已删除所有旧 Web Push 提醒；再次 scan 新增 0。
+
+### 3. 在途投递失败后重新读取并应用最新通知通道
+
+第四轮为了保护在途提醒不修改其通道快照。结果 Web Push 正在发送时用户改成仅 Email，Web Push 失败后仍按旧 `channels` 重试 Web Push。
+
+现在：
+
+- `reconcileForSettings()` 对仍在租约内的 PENDING 调用 `updateInflightPolicy()`：只更新 `channel / channels / channel_index / dedupe_key`，**不删除、不改 attempts、投递日志、租约、`retry_at`、`quiet_until`、`next_attempt_at`**；`channel_index` 会映射到新通道列表（主通道改变则从新主通道开始）。
+- `DeliveryService.deliver()` 在任意外部通道失败后、决定“重试或切换通道”之前，重新从数据库读取 reminder 的最新通道策略。若最新活动通道与刚失败的旧通道不同，记为 `policySwitched`：可重试失败仍按该通道本轮失败写入 retry_at 并安排下次重试；永久失败/次数耗尽则直接从最新策略通道继续。
+- 真实模拟：Web Push 被 gate 暂停，期间设置只允许 Email 后放行并令 Web Push 抛错；第一次结果仍记录 `webpush` 失败且返回 retry，数据库提醒已是 `['email','in_app']`；到 retry 时间第二次使用 Email 成功，调用序列严格为 `webpush → email`，不会再次调用 Web Push。
+
+### 4. 失败重试时间与免打扰延期时间拆分
+
+第四轮把失败退避与免打扰顺延都写入同一个 `next_attempt_at`：首次失败安排 60 秒后重试，重试时落入 22:00–08:00 免打扰后又把 `next_attempt_at` 推到次日 08:00；22:05 用户关闭免打扰时，系统无法知道原来的 `retry_at`，继续错误等待 08:00。
+
+现在 reminders 增加由 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 兼容升级的两个字段：
+
+- `retry_at`：失败退避决定的最早重试时刻；
+- `quiet_until`：实际投递时落入免打扰而顺延到的窗口结束时刻；
+- `next_attempt_at`：实际领取门控时间，由有效触发、`retry_at`、`quiet_until` 计算（不再作为唯一原因字段）。
+
+具体规则：
+
+- 可重试失败：`retry_at = now + backoff`、`quiet_until = NULL`、`next_attempt_at = retry_at`。
+- 实际投递处于免打扰：保留 `retry_at`，将 `quiet_until = 窗口结束`，`next_attempt_at = max(quiet_until, retry_at)`；不调用通道、不增加 attempts。
+- 设置修改导致 `quietHours` 变化：对已失败 PENDING 保留 `retry_at`，丢弃旧 `quiet_until`，以 `max(新 triggerAt, retry_at, now)` 为基准按新免打扰规则重新计算有效 `next_attempt_at`（若仍在免打扰则写入新的 `quiet_until`）；未尝试过的提醒直接用新 `triggerAt`。仅改无关设置或通道时保留原 `retry_at/quiet_until/next_attempt_at`。
+- 成功/最终失败会清空两个辅助时间；切到下一通道时清空退避状态并立即尝试新通道。
+- 新迁移名 `2026-12-27-reminder-split-retry-and-quiet` 会把旧数据中 attempts=0 且 next 晚于 trigger 的视为旧免打扰延期、其余有 attempts 的 next 回填为 `retry_at`，与旧 schema 兼容。
+
+新增回归：首次 Web Push 在 21:59 失败、`retry_at=22:00`；22:00 重试遇到免打扰，`quiet_until` 记到次日 00:00Z，attempts 仍为 1 且无新投递日志；22:05 关闭免打扰后 `retry_at` 仍为 22:00、`quiet_until` 清空、`next_attempt_at=22:05`，立即可投递成功。
+
+第五轮最终测试：默认 `npm test` **57 项通过、3 项 PostgreSQL 可选测试跳过**；设置 `TEST_DATABASE_URL` 后 **60 项全部通过**；`npm run build` 通过。真实 PostgreSQL 16 与 Redis 7 测试服务已在验证后清理。

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { openDatabase } from './database.js'
+import { ReminderService } from './reminders/service.js'
 import { PgScheduleRepository } from './schedules/repository.js'
 import { ScheduleError } from './schedules/scheduler.js'
 import { ScheduleService } from './schedules/service.js'
@@ -83,6 +84,105 @@ test(
       'SELECT version() AS version',
     )
     assert.match(version[0].version, /PostgreSQL 16/)
+  },
+)
+
+test(
+  'PostgreSQL 16 并发：定时扫描已读取旧规则时，设置更新会等待同一 settings 行锁，不能出现 Web Push + Email 双提醒',
+  { skip: !databaseUrl && '设置 TEST_DATABASE_URL 后运行真实 PostgreSQL 集成测试' },
+  async t => {
+    const database = await openDatabase({ databaseUrl })
+    const owner = randomUUID()
+    t.after(async () => {
+      await cleanupOwner(database, owner)
+      await database.close()
+    })
+    const scheduleService = new ScheduleService({
+      repository: new PgScheduleRepository(database),
+      now: () => new Date('2027-02-08T00:00:00.000Z'),
+    })
+    const input = cloneSampleInput()
+    const assignments = input.assignments.map(assignment => ({
+      ...assignment,
+      status: 'confirmed',
+    }))
+    const draft = await scheduleService.generate(owner, input, { assignments })
+    await scheduleService.accept(owner, draft.id, {
+      version: 1,
+      now: '2027-02-08T00:00:00.000Z',
+    })
+
+    const reminderService = new ReminderService({
+      database,
+      now: () => new Date('2027-02-08T00:05:00.000Z'),
+    })
+    const originalInsert = reminderService.insertPlanned.bind(reminderService)
+    let signalEntered
+    const entered = new Promise(resolve => {
+      signalEntered = resolve
+    })
+    let releaseScan
+    const scanGate = new Promise(resolve => {
+      releaseScan = resolve
+    })
+    reminderService.insertPlanned = async (tx, candidates, createdAt) => {
+      // scan 已读取 settings 并据旧 Web Push 规则算出 candidates，但在写库前暂停。
+      // 新代码在读取 settings 时已经持有 FOR UPDATE 行锁，更新事务必须等待。
+      signalEntered()
+      await scanGate
+      return originalInsert(tx, candidates, createdAt)
+    }
+
+    const scanPromise = reminderService.scan({
+      now: new Date('2027-02-08T00:05:00.000Z'),
+    })
+    await entered
+    let updateSettled = false
+    const updatePromise = new ReminderService({
+      database,
+      now: () => new Date('2027-02-08T00:10:00.000Z'),
+    })
+      .updateSettings(owner, {
+        leadMinutes: [60],
+        startLeadMinutes: null,
+        channels: ['email'],
+      })
+      .then(result => {
+        updateSettled = true
+        return result
+      })
+    await new Promise(resolve => setTimeout(resolve, 250))
+    const blockedWhileScanHeld = !updateSettled
+    releaseScan()
+    await Promise.all([scanPromise, updatePromise])
+    assert.equal(
+      blockedWhileScanHeld,
+      true,
+      '设置更新必须等待已读取旧规则的扫描事务释放 settings 行锁',
+    )
+
+    const { rows } = await database.query(
+      'SELECT * FROM reminders WHERE owner_id = $1 ORDER BY created_at, id',
+      [owner],
+    )
+    const pending = rows.filter(row => row.status === 'PENDING')
+    // 两份样例作业的 deadline lead=60 各一条；不能同时存在旧 Web Push 行。
+    assert.equal(pending.length, 2)
+    assert.ok(pending.every(row => row.kind === 'deadline'))
+    assert.ok(pending.every(row => JSON.stringify(row.channels) === JSON.stringify(['email', 'in_app'])))
+    assert.equal(new Set(pending.map(row => row.assignment_id)).size, 2)
+    assert.ok(rows.filter(row => row.status === 'SUPERSEDED').length > 0)
+    const after = await new ReminderService({
+      database,
+      now: () => new Date('2027-02-08T00:10:00.000Z'),
+    }).scan({ now: new Date('2027-02-08T00:10:00.000Z') })
+    assert.equal(after.created, 0)
+    const finalPending = (await database.query(
+      `SELECT * FROM reminders WHERE owner_id = $1 AND status = 'PENDING'`,
+      [owner],
+    )).rows
+    assert.equal(finalPending.length, 2)
+    assert.ok(finalPending.every(row => JSON.stringify(row.channels) === JSON.stringify(['email', 'in_app'])))
   },
 )
 

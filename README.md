@@ -97,13 +97,15 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 规则修改（`PUT /api/reminder-settings`）不再整批删除 PENDING 再重建，而是按“业务提醒发生实例”（kind + owner + 目标 + referenceAt + lead）与现有记录**增量对账**：
 
-- 正在投递（`lease_until > now`）的 PENDING 保持原记录不动，不删除、不清空 attempts/投递日志，也不插入同一实例的第二条提醒。
+- 正在投递（`lease_until > now`）的 PENDING 不删除、不清空 attempts/投递日志/租约/重试时间，也不插入同一实例的第二条提醒；只更新通道策略字段，使本次失败后的下一次重试或降级能读取到用户最新通道。
 - 未受此次设置变化影响的提醒原样保留。例如只修改任务开始提前量时，已失败的截止提醒仍保留原 ID、attempts、失败日志和下次重试时间。
-- 同一实例仍然有效、只是通道或免打扰/触发时间变化时原地更新字段；保留 ID、attempts 与历史日志。已失败过的提醒保留原重试时间（新触发时刻更晚时不能提前），从未尝试过的延期提醒才重新计算有效到期时间。
-- 新规则不再需要的空闲 PENDING 只置为 `MUTED` 保留历史，并删除其旧 Outbox；终态提醒对齐新去重键，避免换通道后把已投递实例再次发送。
+- 同一实例仍然有效、只是通道或免打扰/触发时间变化时原地更新字段；保留 ID、attempts 与历史日志。失败重试时间与免打扰延期时间分别存入 `retry_at` / `quiet_until`，`next_attempt_at` 只作为二者算出的有效投递时间；关闭免打扰时清除旧 `quiet_until`，保留 `retry_at` 并立即重新到期。
+- 新规则不再需要的空闲 PENDING 置为 `SUPERSEDED`（规则停用，区别于用户主动 `MUTED`）并保留历史、删除旧 Outbox。此后重新启用同一规则时，原 reminder 记录恢复为 `PENDING`、重新计算时间并重建 `reminder.created` Outbox；用户主动静音的 `MUTED` 不会被恢复。
+- 终态提醒对齐新去重键，避免换通道后把已投递实例再次发送。
 - 对未派发的 Outbox 更新 `available_at`；已派发且仍在 BullMQ 延迟中的同 jobId 任务由恢复扫描 `promote()` 提前，或由 Worker 的 `next_attempt_at` 领取校验/手动延期保证按数据库时间执行。
+- 读取规则使用 `reminder_settings` 行锁（`SELECT ... FOR UPDATE`）与设置更新事务串行化：如果定时扫描已读取旧规则，设置更新会等待扫描提交后再对账，旧规则扫描不会在设置更新后插入旧的 Web Push/Email 重复提醒。
 
-启动升级迁移：`openDatabase()` 在建表后、处理任何请求前运行 `schema_migrations` 内的幂等迁移（迁移名 `2026-12-27-reminder-canonical-dedupe`）。它把旧版带 `scheduleId/scheduleVersion` 的 `dedupe_key` 规范化为当前业务键：旧 `DELIVERED` 行不会重新生成 PENDING，旧 PENDING 行保留原 reminder id 和 Outbox 继续投递；如果旧版本已产生重复行，则优先保留已投递行，其余 PENDING 置 `MUTED` 并删除其 Outbox，重复的终态历史行用 `superseded:<id>` 键保留。迁移与迁移记录同事务提交，重复启动不重复执行。
+启动升级迁移：`openDatabase()` 在建表后、处理任何请求前运行 `schema_migrations` 内的幂等迁移。`2026-12-27-reminder-canonical-dedupe` 把旧版带 `scheduleId/scheduleVersion` 的 `dedupe_key` 规范化为当前业务键：旧 `DELIVERED` 行不会重新生成 PENDING，旧 PENDING 行保留原 reminder id 和 Outbox 继续投递；如果旧版本已产生重复行，则优先保留已投递行，其余 PENDING 置 `MUTED` 并删除其 Outbox，重复的终态历史行用 `superseded:<id>` 键保留。`2026-12-27-reminder-split-retry-and-quiet` 把旧数据中单一的 `next_attempt_at` 按 attempts 回填为 `retry_at`/`quiet_until`。迁移与迁移记录同事务提交，重复启动不重复执行。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -113,14 +115,14 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 | `GET /api/reminder-settings` | 读取当前 owner 的规则；首次读取会把默认规则落库。 |
 | `PUT /api/reminder-settings` | 部分更新 `leadMinutes, startLeadMinutes, quietHours, channels`。`leadMinutes` 为 1–10 个 0–43200 的整数；`startLeadMinutes` 可为整数或 `null`（关闭开始前提醒）；`channels` 支持 `webpush/email/in_app`，`in_app` 自动补到末尾。 |
 
-提醒状态：`PENDING`（已持久化待投递）、`DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`、`FAILED`。`ackedAt` 可叠加在投递状态上。每次通道尝试另存 `reminder_deliveries`，包括通道、尝试序号、结果、错误与供应商消息 ID；通道接受不等于用户已读。
+提醒状态：`PENDING`（已持久化待投递）、`DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`（用户主动静音）、`SUPERSEDED`（规则变更停用，可随规则重新启用恢复）、`FAILED`。`ackedAt` 可叠加在投递状态上。每次通道尝试另存 `reminder_deliveries`，包括通道、尝试序号、结果、错误与供应商消息 ID；通道接受不等于用户已读。
 
 运行时链路：
 
 1. 接受草稿写 `schedule.accepted` Outbox。
 2. Worker 轮询 Outbox，按 `available_at` 到点转发到 BullMQ `assignment-events` 队列。入队成功后才记 `dispatched_at`；失败则保留待转发。
 3. `schedule.accepted` 处理器幂等生成 Reminder 和 `reminder.created` Outbox；Worker 每分钟扫描所有 ACTIVE 计划补齐遗漏。
-4. `reminder.created` 处理器先检查用户当前免打扰设置：若当前处于免打扰则不改状态、不调用通道，只把 `next_attempt_at` 写到窗口结束。否则按通道顺序投递；可重试失败默认每通道最多 3 次、指数退避，主通道耗尽后在同一作业内继续降级，全部失败才置 `FAILED` 并保留错误。
+4. `reminder.created` 处理器先检查用户当前免打扰设置：若当前处于免打扰则不改状态、不调用通道，只把 `quiet_until` 写到窗口结束并保留 `retry_at`，`next_attempt_at` 取较晚者。否则按通道顺序投递；外部调用失败后、安排重试或降级前重新读取最新通道策略；可重试失败默认每通道最多 3 次、指数退避，主通道耗尽后在同一作业内继续降级，全部失败才置 `FAILED` 并保留错误。
 5. Worker 启动及每个 tick 都会调用恢复扫描：Redis 清空或任务丢失后，按数据库中仍 `PENDING` 且到期的 Reminder 用原 Outbox ID 作为 BullMQ `jobId` 补投；重复消费不会再次调用已进入终态的通道。
 
 重试不是只靠 BullMQ 入队时的退避配置：`DeliveryService` 的数据库领取条件包含 `next_attempt_at <= now`，尚未到期的任务不会领取、不会调用通道，只返回 `deferred(retry_not_due, retryAt)`。事件处理器随后对**任何新旧任务**直接调用 BullMQ `job.moveToDelayed(retryAt毫秒, token)` 并抛 `DelayedError`；因此旧版用内置 `exponential 1s` 入队的任务也会按数据库时间延期。`backoffStrategy` 仅作为无法手动延期或非提醒事件异常重试的兜底。`REMINDER_RETRY_BASE_MS=60000` 的首个 HTTP 503 仍会在约 60 秒后才重试。
@@ -152,7 +154,7 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 54 项通过、2 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+默认 `npm test` 使用内存 PGlite，共 57 项通过、3 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
 PowerShell：
 
@@ -179,6 +181,10 @@ TEST_DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/schedule
 - 外部通知请求只含白名单展示字段，不包含 `owner` 或排期内部 ID；
 - 旧格式 `dedupe_key` 升级迁移：旧 DELIVERED 不重发、旧 PENDING 不重复生成，旧重复数据清理正确且迁移可重复启动；
 - 修改规则采用增量对账：在途提醒不删除、不重复发送；只改任务开始设置不会清空截止提醒的 attempts、失败日志或重试时间；
+- 规则关闭后重新启用：`SUPERSEDED` 提醒恢复原 ID/原记录为 PENDING 并重建 Outbox；用户主动静音的 `MUTED` 保持静音；
+- PostgreSQL 真实并发：旧规则扫描持有 settings 行锁时，设置更新等待扫描提交后再对账，最终只有最新 Email 通道提醒，不会同时出现 Web Push + Email；
+- 投递中修改为仅 Email：Web Push 失败后的下一次重试自动使用 Email 成功，不再重试旧 Web Push；
+- 失败重试落入免打扰后：`retry_at` 保持原失败重试时间、`quiet_until` 单独记录睡眠窗口；关闭免打扰后清空 `quiet_until` 并按 `retry_at` 立即恢复投递；
 - 关闭免打扰后原地提前同一提醒的 `next_attempt_at`，恢复扫描把旧延迟 job `promote()` 后只成功投递一次；
 - 未到数据库 `next_attempt_at` 的旧队列任务不调用通道；旧 `exponential 1s` 任务在真实 BullMQ 中被精确延期到数据库时间；
 - 纽约 2027-03-14 春季前拨与 2027-11-07 秋季回拨的免打扰结束时刻按 IANA 时区计算正确；

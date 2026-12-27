@@ -31,6 +31,8 @@ export const REMINDER_SCHEMA = `
     dedupe_key text NOT NULL,
     status text NOT NULL DEFAULT 'PENDING',
     attempts integer NOT NULL DEFAULT 0,
+    retry_at timestamptz,
+    quiet_until timestamptz,
     next_attempt_at timestamptz,
     lease_until timestamptz,
     delivered_at timestamptz,
@@ -41,6 +43,8 @@ export const REMINDER_SCHEMA = `
     updated_at timestamptz NOT NULL,
     UNIQUE (dedupe_key)
   );
+  ALTER TABLE reminders ADD COLUMN IF NOT EXISTS retry_at timestamptz;
+  ALTER TABLE reminders ADD COLUMN IF NOT EXISTS quiet_until timestamptz;
   CREATE INDEX IF NOT EXISTS reminder_owner_trigger
     ON reminders(owner_id, trigger_at, id);
   CREATE INDEX IF NOT EXISTS reminder_pending_due

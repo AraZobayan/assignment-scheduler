@@ -1,6 +1,7 @@
 import { canonicalReminderDedupeKey } from './rule.js'
 
 export const REMINDER_DEDUPE_MIGRATION = '2026-12-27-reminder-canonical-dedupe'
+export const REMINDER_TIMING_MIGRATION = '2026-12-27-reminder-split-retry-and-quiet'
 
 const STATUS_PRIORITY = {
   DELIVERED: 50,
@@ -25,7 +26,7 @@ function keeperScore(row, canonicalKey) {
  * 保留作历史，如有键冲突则改为稳定的 superseded:<id> 键。整个迁移与迁移记录在
  * 同一事务提交，重复启动不会重复执行。
  */
-export async function runReminderMigrations(database) {
+async function runDedupeMigration(database) {
   return database.transaction(async tx => {
     const claimed = await tx.query(
       `INSERT INTO schema_migrations (name)
@@ -109,4 +110,47 @@ export async function runReminderMigrations(database) {
     }
     return summary
   })
+}
+
+async function runTimingMigration(database) {
+  return database.transaction(async tx => {
+    const claimed = await tx.query(
+      `INSERT INTO schema_migrations (name)
+       VALUES ($1)
+       ON CONFLICT (name) DO NOTHING
+       RETURNING name`,
+      [REMINDER_TIMING_MIGRATION],
+    )
+    if (claimed.rows.length === 0) return { applied: false, changed: 0 }
+
+    // 旧数据只有 next_attempt_at：有失败记录的行把它视作失败重试时间；从未尝试
+    // 且 next 晚于原定触发的行视为旧版免打扰延期。新字段从此可以独立计算。
+    const retries = await tx.query(
+      `UPDATE reminders SET retry_at = next_attempt_at
+       WHERE status = 'PENDING' AND attempts > 0
+         AND retry_at IS NULL AND quiet_until IS NULL AND next_attempt_at IS NOT NULL
+       RETURNING id`,
+    )
+    const deferred = await tx.query(
+      `UPDATE reminders SET quiet_until = next_attempt_at
+       WHERE status = 'PENDING' AND attempts = 0 AND retry_at IS NULL AND quiet_until IS NULL
+         AND next_attempt_at IS NOT NULL AND next_attempt_at > trigger_at
+       RETURNING id`,
+    )
+    return { applied: true, changed: retries.rows.length + deferred.rows.length }
+  })
+}
+
+export async function runReminderMigrations(database) {
+  const dedupe = await runDedupeMigration(database)
+  const timing = await runTimingMigration(database)
+  return {
+    ...dedupe,
+    applied: dedupe.applied || timing.applied,
+    scanned: dedupe.scanned ?? 0,
+    changed: (dedupe.changed ?? 0) + timing.changed,
+    muted: dedupe.muted ?? 0,
+    duplicateGroups: dedupe.duplicateGroups ?? 0,
+    timing,
+  }
 }
