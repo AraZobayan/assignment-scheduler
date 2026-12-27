@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
+import { DelayedError } from 'bullmq'
 import { openDatabase } from '../api/database.js'
 import { DATABASE_BACKOFF_TYPE, OutboxRelay } from '../api/outbox/relay.js'
 import { DeliveryService } from '../api/reminders/delivery.js'
@@ -18,6 +19,7 @@ class FakeQueue {
     this.jobs = new Map()
     this.addCalls = []
     this.failAdds = 0
+    this.promoted = []
   }
 
   async add(name, data, options = {}) {
@@ -29,6 +31,7 @@ class FakeQueue {
     const id = options.jobId ?? randomUUID()
     if (this.jobs.has(id)) return this.jobs.get(id)
     const jobs = this.jobs
+    const queue = this
     const job = {
       id,
       name,
@@ -39,6 +42,10 @@ class FakeQueue {
       },
       async remove() {
         jobs.delete(id)
+      },
+      async promote() {
+        queue.promoted.push(id)
+        this.state = 'waiting'
       },
     }
     jobs.set(id, job)
@@ -123,10 +130,11 @@ test('Outbox 转发与幂等消费：先接受、后建提醒，重复 schedule.
   const relay = new OutboxRelay({ database, queue, workerId: 'test-relay' })
   const { notifiers, calls } = createNotifiers()
   const delivery = new DeliveryService({ database, notifiers })
+  let handlerNow = SCAN_NOW
   const handler = createEventHandler({
     reminderService,
     deliveryService: delivery,
-    now: () => SCAN_NOW,
+    now: () => handlerNow,
   })
 
   const accepted = await relay.dispatchPending({ now: SCAN_NOW })
@@ -146,6 +154,7 @@ test('Outbox 转发与幂等消费：先接受、后建提醒，重复 schedule.
   assert.equal(due.dispatched, 1)
   const reminderJob = [...queue.jobs.values()].find(job => job.name === 'reminder.created')
   assert.ok(reminderJob)
+  handlerNow = new Date('2027-02-08T00:50:00.000Z')
   const delivered = await handler(reminderJob)
   assert.equal(delivered.status, 'delivered')
   assert.equal(calls.length, 1)
@@ -270,10 +279,11 @@ test('事件处理器：可重试失败会抛出交给 BullMQ 重试，下一次
     maxAttempts: 2,
     retryBaseMs: 60_000,
   })
+  let handlerNow = new Date('2027-02-08T00:50:00.000Z')
   const handler = createEventHandler({
     reminderService,
     deliveryService: delivery,
-    now: () => new Date('2027-02-08T00:50:00.000Z'),
+    now: () => handlerNow,
   })
 
   let retryError
@@ -298,6 +308,7 @@ test('事件处理器：可重试失败会抛出交给 BullMQ 重试，下一次
   assert.equal(pending.attempts, 1)
 
   shouldFail = false
+  handlerNow = new Date('2027-02-08T00:51:00.000Z')
   const result = await handler(job)
   assert.equal(result.status, 'delivered')
   assert.equal(calls.length, 2)
@@ -332,7 +343,7 @@ test('免打扰顺延返回给 BullMQ 的 retryAfterMs 精确等于数据库 nex
   )
 })
 
-test('设置更新会回收延期中的旧提醒：恢复扫描重建新任务，旧延迟 job 最终只 no-op', async t => {
+test('设置更新保留延期提醒：同一 ID/Outbox 更新时间后，恢复扫描提升旧延迟 job 并只投递一次', async t => {
   const database = await openDatabase()
   t.after(() => database.close())
   let nowMs = Date.parse('2027-02-11T13:00:00.000Z')
@@ -394,31 +405,96 @@ test('设置更新会回收延期中的旧提醒：恢复扫描重建新任务�
   oldJob.state = 'delayed'
   assert.equal((await reminderService.list(owner))[0].nextAttemptAt, '2027-02-12T00:00:00.000Z')
 
-  // 23:10 关闭免打扰：旧延期 PENDING 及其 Outbox 必须被回收并立即重建。
+  // 23:10 关闭免打扰：保留同一条 PENDING 与旧 Outbox，只把有效待投时间提前。
   nowMs = Date.parse('2027-02-11T15:10:00.000Z')
   await reminderService.updateSettings(owner, { quietHours: null })
   const [rebuilt] = await reminderService.list(owner)
-  assert.notEqual(rebuilt.id, oldReminder.id)
+  assert.equal(rebuilt.id, oldReminder.id)
   assert.equal(rebuilt.nextAttemptAt, '2027-02-11T13:30:00.000Z')
   const { rows: oldOutbox } = await database.query(
     `SELECT COUNT(*)::int AS count FROM outbox
      WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
     [oldReminder.id],
   )
-  assert.equal(oldOutbox[0].count, 0)
+  assert.equal(oldOutbox[0].count, 1)
 
-  // 恢复扫描不能再因为旧 reminder 已被删/旧 next_attempt_at 在未来而返回 0。
+  // 数据库已经到期，恢复扫描把同一个旧 BullMQ 延迟 job 提升，而不是新增第二个。
   const recovered = await relay.recoverDueDeliveries({ now: new Date(nowMs) })
   assert.deepEqual(recovered, { candidates: 1, requeued: 1, failed: 0 })
-  const rebuiltJob = [...queue.jobs.values()].find(
-    job => job.name === 'reminder.created' && job.data.reminderId === rebuilt.id,
-  )
-  assert.ok(rebuiltJob)
-  assert.equal((await handler(rebuiltJob)).status, 'delivered')
+  assert.deepEqual(queue.promoted, [oldJob.id])
+  assert.equal(oldJob.state, 'waiting')
+  assert.equal((await handler(oldJob)).status, 'delivered')
   assert.equal(calls.length, 1)
-
-  // Redis 里残留的旧延迟 job 仍可能执行：查不到旧 reminder，只 no-op，不重发。
-  assert.equal((await handler(oldJob)).status, 'not_found')
+  assert.equal((await handler(oldJob)).status, 'delivered')
   assert.equal(calls.length, 1)
   assert.equal((await reminderService.list(owner)).length, 1)
+})
+
+test('旧入队退避的 job 提前执行：数据库未到 next_attempt_at 不调用通道，改为精确 moveToDelayed', async t => {
+  const { database, owner, reminderService } = await setupActive(t)
+  await reminderService.scan({ now: SCAN_NOW })
+  const [target] = await reminderService.list(owner)
+  assert.ok(target)
+
+  let shouldSucceed = false
+  const { notifiers, calls } = createNotifiers(async () => {
+    if (!shouldSucceed) throw new Error('HTTP 503')
+    return { accepted: true, providerMessageId: 'push-ok' }
+  })
+  const delivery = new DeliveryService({
+    database,
+    notifiers,
+    maxAttempts: 3,
+    retryBaseMs: 60_000,
+  })
+  const first = await delivery.deliver(target.id, { now: target.triggerAt })
+  assert.equal(first.status, 'retry')
+  assert.equal(first.retryAt, '2027-02-08T00:51:00.000Z')
+  assert.equal(calls.length, 1)
+
+  const delayed = []
+  const legacyJob = {
+    id: `legacy-${target.id}`,
+    name: 'reminder.created',
+    data: { reminderId: target.id },
+    // 这是升级前入队任务的实际旧退避配置：内置 exponential，约 1 秒后重试。
+    opts: { attempts: 20, backoff: { type: 'exponential', delay: 1000 } },
+    async moveToDelayed(timestamp, token) {
+      delayed.push({ timestamp, token })
+    },
+  }
+  let handlerNow = new Date('2027-02-08T00:50:01.000Z')
+  const handler = createEventHandler({
+    reminderService,
+    deliveryService: delivery,
+    now: () => handlerNow,
+  })
+
+  await assert.rejects(
+    () => handler(legacyJob, 'legacy-worker-token'),
+    error => error instanceof DelayedError,
+  )
+  assert.equal(calls.length, 1, '旧 job 提前执行时不能再次调用通知网关')
+  assert.deepEqual(delayed, [
+    { timestamp: Date.parse(first.retryAt), token: 'legacy-worker-token' },
+  ])
+  const pending = (
+    await database.query('SELECT * FROM reminders WHERE id = $1', [target.id])
+  ).rows[0]
+  assert.equal(pending.status, 'PENDING')
+  assert.equal(pending.attempts, 1)
+  assert.equal(new Date(pending.next_attempt_at).toISOString(), first.retryAt)
+  const logCount = (
+    await database.query(
+      'SELECT COUNT(*)::int AS count FROM reminder_deliveries WHERE reminder_id = $1',
+      [target.id],
+    )
+  ).rows[0].count
+  assert.equal(logCount, 1)
+
+  shouldSucceed = true
+  handlerNow = new Date(first.retryAt)
+  assert.equal((await handler(legacyJob, 'legacy-worker-token')).status, 'delivered')
+  assert.equal(calls.length, 2)
+  assert.equal(delayed.length, 1, '到期后直接交付，不再延期')
 })

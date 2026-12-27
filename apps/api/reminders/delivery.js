@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isUuid } from '../identity.js'
 import { deferForQuietHours } from './rule.js'
-import { ReminderError, reminderNotificationView, reminderView } from './service.js'
+import { ReminderError, iso, reminderNotificationView, reminderView } from './service.js'
 
 export class ChannelError extends Error {
   constructor(message, { retryable = true, statusCode = null, providerMessageId = null } = {}) {
@@ -151,6 +151,39 @@ export class DeliveryService {
     return rows[0] ?? null
   }
 
+  notClaimedResult(row, nowDate, reminderId) {
+    if (!row) return { status: 'not_found', reminderId }
+    if (row.status !== 'PENDING') return statusResult(row, reminderId)
+    const nowMs = nowDate.getTime()
+    const nextAttemptMs = row.next_attempt_at ? new Date(row.next_attempt_at).getTime() : null
+    if (nextAttemptMs !== null && nextAttemptMs > nowMs) {
+      return {
+        status: 'deferred',
+        reminderId,
+        reason: 'retry_not_due',
+        retryAt: iso(row.next_attempt_at),
+        reminder: reminderView(row),
+      }
+    }
+    if (row.lease_until && new Date(row.lease_until).getTime() > nowMs) {
+      return {
+        status: 'in_progress',
+        reminderId,
+        reason: 'delivery_in_progress',
+        retryAt: iso(row.lease_until),
+        reminder: reminderView(row),
+      }
+    }
+    // 极端并发下领取 UPDATE 未能命中，但读到的行仍空闲且已到期：短暂重试。
+    return {
+      status: 'in_progress',
+      reminderId,
+      reason: 'delivery_claim_not_available',
+      retryAt: new Date(nowMs + 1000).toISOString(),
+      reminder: reminderView(row),
+    }
+  }
+
   async logAttempt(tx, { reminderId, channel, attemptNo, outcome, error, providerMessageId, attemptedAt }) {
     await tx.query(
       `INSERT INTO reminder_deliveries
@@ -186,10 +219,13 @@ export class DeliveryService {
        SET lease_until = $2
        WHERE id = $1 AND status = 'PENDING'
          AND (lease_until IS NULL OR lease_until <= $3)
+         AND (next_attempt_at IS NULL OR next_attempt_at <= $3)
        RETURNING *`,
       [reminderId, leaseUntil, nowIso],
     )
-    if (!claimed.rows[0]) return statusResult(await this.read(reminderId), reminderId)
+    if (!claimed.rows[0]) {
+      return this.notClaimedResult(await this.read(reminderId), nowDate, reminderId)
+    }
 
     let reminder = claimed.rows[0]
     const claimedLease = leaseUntil

@@ -92,7 +92,7 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
   - `channels` 中 `in_app` 自动保留在最后，作为最终兜底；
   - 生成稳定去重键和目标时刻，输出可直接落库的候选列表。
 - `reminders/service.js`：
-  - `getSettings / updateSettings` 将规则保存到 `reminder_settings`（settings JSONB + version）；规则更新会删除未到期的旧 PENDING 提醒、回收旧 Outbox，再按新规则重建；
+  - `getSettings / updateSettings` 将规则保存到 `reminder_settings`（settings JSONB + version）；规则更新按业务提醒 occurrence 做增量对账（第四轮最终方案，见第九节），不删除在途记录，也不清空失败日志与重试状态；
   - `scan()` / `materializeSchedule()` 只读 ACTIVE 计划，在事务内写 `reminders` 与 `reminder.created` Outbox；`dedupe_key` 唯一，重复扫描 `ON CONFLICT DO NOTHING`；
   - `list / ack / mute`：owner 隔离；`ackedAt` 是独立字段，静音仅改状态为 `MUTED`。
 - 数据表（`reminders/schema.js`）：`reminder_settings`、`reminders`、`reminder_deliveries`。保存规则快照（channels JSON）、触发时刻、参考时刻、提前量、状态、尝试次数、下次重试时间、租约、投递通道、最后错误与确认时间。投递日志按 `(reminder_id, channel, attempt_no)` 唯一。
@@ -111,7 +111,7 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 - `apps/worker/processor.js` 是可直接测试的事件处理器：
   - `schedule.accepted` → `materializeSchedule`（唯一键保证重放不重复建提醒）；
   - `reminder.created` → `DeliveryService.deliver`（终态记录直接返回，不再调用通道）；
-  - 可重试失败或免打扰顺延时抛出带 `retryAfterMs` 的错误，由 Worker 的 BullMQ 自定义退避策略按数据库 `next_attempt_at` 精确重试。
+  - 可重试失败或免打扰顺延时先通过 `job.moveToDelayed(next_attempt_at, token)` + `DelayedError` 精确延期（新旧队列任务一致），自定义 `backoffStrategy` 作为兜底。
 - `apps/worker/main.js` 同时运行事件 Worker 与原有 `development-probe` Worker；创建 `assignment-events` 队列、OutboxRelay、ReminderService、DeliveryService，注册 `completed/failed/error` 日志与优雅关闭。
 - 队列：`OUTBOX → BullMQ(assignment-events) → Worker`；Redis 只是投递通道，不是唯一事实来源。
 
@@ -120,14 +120,15 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 - Worker 启动时立即执行一次 tick，此后按 `WORKER_TICK_MS` 周期执行：
   1. `reminderService.scan()`：从 ACTIVE 计划补齐遗漏提醒和 Outbox；
   2. `relay.dispatchPending()`：转发未转发 Outbox；
-  3. `relay.recoverDueDeliveries()`：按 `reminders.status='PENDING' AND next_attempt_at <= now AND 租约空闲` 找回业务上仍待投递的提醒，用原 Outbox UUID 作为 jobId 幂等补投。若旧 job 处于 failed/completed，会先移除再补；若在 waiting/delayed/active 则保持原任务。
+  3. `relay.recoverDueDeliveries()`：按 `reminders.status='PENDING' AND next_attempt_at <= now AND 租约空闲` 找回业务上仍待投递的提醒，用原 Outbox UUID 作为 jobId 幂等补投。若旧 job 处于 failed/completed，会先移除再补；若在 delayed 且数据库已到期，会 `promote()` 回 waiting；waiting/active 保持原任务。
 - 因此进程重启或 Redis 数据丢失后，已持久化的待投递提醒可以恢复；重复的 `schedule.accepted` / `reminder.created` 不会重复建业务提醒，也不会再次调用已进入终态的通道。
 
 ### 5. 提醒投递、失败重试与降级
 
 - `reminders/delivery.js`：
   - `webpush` / `email` 是通用 JSON webhook 适配器（`REMINDER_WEBPUSH_URL` / `REMINDER_EMAIL_URL` 及可选 `_TOKEN`）；`in_app` 始终可用，作为最终兜底；
-  - 每个通道对 408/429/5xx 或网络错误可重试（默认 3 次、指数退避，并把真实 `next_attempt_at` 换算为 BullMQ 延迟）；其它 4xx 为永久失败，立即转下一通道；
+  - 每个通道对 408/429/5xx 或网络错误可重试（默认 3 次、指数退避，并把真实 `next_attempt_at` 作为 BullMQ 绝对延期时间）；其它 4xx 为永久失败，立即转下一通道；
+  - 数据库领取条件校验 `next_attempt_at <= now`，未到期的旧队列任务不会被提前发送；
   - 状态：`PENDING → DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`、`FAILED`（全通道失败）；`next_attempt_at`、`attempts`、`last_error`、`delivered_channel`、`delivered_at` 与日志都持久化；
   - 以 `lease_until` 租约领取；租约过期可被恢复扫描接管；
   - HTTP 请求带稳定 `Idempotency-Key`，但按设计只承诺至少一次，不把通道接受说成用户已读，也不承诺外部恰好一次。
@@ -143,8 +144,8 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 
 ### 测试与构建
 
-- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项；第三轮补 8 项升级/延期/时区回归测试。
-- `npm test`：51 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 53 项全部通过。
+- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项；第三轮补 8 项升级/延期/时区回归测试；第四轮补 3 项在途/重试状态/旧队列任务测试。
+- `npm test`：54 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 56 项全部通过。
 - `npm run build`：`tsc --noEmit` 与 Vite 生产构建通过。
 - 已用 `docker compose up -d --wait` 启动真实 PostgreSQL 16 / Redis 7，运行 API + Worker 端到端：接受排期后 Worker 经 BullMQ 处理，未配置外部通道时两条即时提醒落为 `FALLBACK_DELIVERED` / `in_app`，一条未来提醒保持 `PENDING`。
 
@@ -192,11 +193,11 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 现在：
 
 - `reminders/delivery.js` 计算并持久化 `next_attempt_at`（从 `REMINDER_RETRY_BASE_MS` 起指数退避；免打扰取窗口结束）；
-- `apps/worker/processor.js` 把 `retryAt - now` 作为 `retryAfterMs` 附加到抛出的错误；
+- `apps/worker/processor.js` 的最终实现（第四轮）先调用 `job.moveToDelayed(Date.parse(retryAt), token)` 并抛 `DelayedError`，不再依赖入队时的 backoff；同时保留 `retryAfterMs` 作为无法手动延期时的兜底；
 - `apps/api/outbox/relay.js` 的 job backoff 类型为自定义 `database-retry-at`；
-- `apps/worker/main.js` 给事件 Worker 配置 `settings.backoffStrategy = createRetryBackoff()`，遇到带 `retryAfterMs` 的错误就返回该毫秒数；其他未预期错误才按基数做有限指数退避。
+- `apps/worker/main.js` 给事件 Worker 配置 `settings.backoffStrategy = createRetryBackoff()`，只在兜底路径或非提醒事件异常重试时使用。
 
-因此 BullMQ 的延迟与数据库 `next_attempt_at` 使用同一时刻。已用真实 Redis/BullMQ 验证：首轮抛 `retryAfterMs=60000` 后，1.6 秒时 job 仍为 `delayed`、尝试次数仍为 1、delay 精确为 60000ms；单元测试同时覆盖配置 60 秒和免打扰 9 小时（32400000ms）。
+因此 BullMQ 的延迟与数据库 `next_attempt_at` 使用同一时刻。第二轮曾用真实 Redis/BullMQ 验证新任务的 `retryAfterMs=60000` 会保持 delayed；第四轮进一步验证了入队时带旧 `exponential 1s` 配置的任务也按数据库时间延期（见第九节）。
 
 还用真实 API + Worker 跑了第二轮端到端场景：配置 `REMINDER_RETRY_BASE_MS=60000` 并让模拟 Webhook 对首轮请求返回 HTTP 503。两条即时提醒在首轮失败后 3.5 秒仍为 `PENDING`、`attempts=1`、`next_attempt_at - updated_at=60000ms`，Webhook 调用次数没有增加；抓到的请求只含 10 个展示字段，没有 `owner` 或 `scheduleId`。验证结束后已清理 Docker 测试容器和卷。
 
@@ -216,16 +217,9 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 
 `apps/api/reminders.migration.test.js` 覆盖：真实关闭并重新打开数据库（升级启动路径）的旧 DELIVERED；旧 PENDING 原 id/原 Outbox 保留且仅投递一次；旧-旧重复；旧 DELIVERED 与中间版本的新格式 PENDING 碰撞；重复启动迁移 applied=false。
 
-### 2. 设置更新时回收延期中的 PENDING 并重建
+### 2. 设置更新时处理延期中的 PENDING（第四轮已替换为增量对账）
 
-原 `updateSettings()` 只删除 `status='PENDING' AND trigger_at > now` 的行。免打扰把 reminder 从原定 21:30 延到次日 08:00 后，`trigger_at` 已是过去时间，但 `next_attempt_at` 仍在未来，于是：
-
-- 23:10 关闭免打扰后旧提醒还等到 08:00，恢复扫描的 `candidates` 为 0；
-- 若同时修改提前量/通道，旧延期行与新规则生成的提醒并存，存在重复投递风险。
-
-现在设置变更事务中删除该 owner 的**所有 PENDING 提醒**和对应 `reminder.created` Outbox，不再用 `trigger_at > now` 过滤；提交后 `scan({now, owner})` 按新规则重建。重建时 `plannedRemindersForSchedule` 基于新的提前量、通道和免打扰规则重新计算 `trigger_at` 与 `next_attempt_at`：若关闭免打扰，旧延期提醒会以原定/新提前量时刻立即到期（早于当前时间也可进入恢复扫描），而不是继续等旧 08:00。
-
-旧 BullMQ 延迟 job 没有被删除（API 不直接操作 Redis），但因为旧 reminder 行及其 Outbox 已删除，job 到点执行时 `DeliveryService.deliver` 返回 `not_found`，`createEventHandler` 只记录 warn 并完成，**不会再调用通道**。新提醒使用新 UUID/Outbox/jobId，因此不受旧 job 阻塞。`apps/worker/reminders.test.js` 的升级用例验证了：旧 job 先因免打扰延期、设置更新后恢复扫描 requeue 1 个新任务并成功投递，再执行旧延迟 job 只返回 `not_found`，通知次数仍为 1；`apps/api/reminders.service.test.js` 同时验证关闭免打扰和修改提前量+通道两种情况旧行/旧 Outbox 均被回收。
+第三轮曾把“删除该 owner 的所有 PENDING 并重建”作为修复，解决了旧 `trigger_at > now` 条件漏掉延期行的问题；但第四轮审查指出该方案会打断正在投递的记录并清空无关提醒的失败日志/重试状态。该方案现已完全移除，当前实现是按业务 occurrence 增量对账（详见第九节），代码中不存在整批删除 PENDING 的路径。
 
 ### 3. DST 春季前拨/秋季回拨的免打扰结束时刻
 
@@ -237,3 +231,48 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 - 2027-11-07 02:00Z（22:00 EDT）→ `2027-11-07T13:00:00.000Z`（08:00 EST）。
 
 此外在真实 PostgreSQL 16 上手工执行了旧 DELIVERED 升级验证：迁移后状态仍为 `DELIVERED`、dedupe_key 规范化、reminder id 不变、旧 Outbox 仍为 1 条、随后扫描 `created=0`、再次迁移 `applied=false`；最终 Worker 在迁移后的 PostgreSQL schema 上正常启动并进入 ready。
+
+## 九、第四轮审查反馈修复
+
+### 1. 设置更新改为按业务 occurrence 增量对账，不再整批删除 PENDING
+
+第三轮使用“删除该 owner 所有 PENDING → 扫描重建”的方案。新审查复现了严重竞态：
+
+1. Worker 已领取截止提醒、租约有效，正在等待通知网关返回；
+2. 用户修改任务开始提醒的提前时间（本不应影响该截止提醒）；
+3. 原实现删除全部 PENDING，连同在途截止提醒一起删除并新建；
+4. 原通道发送成功，但写 `reminder_deliveries` 时外键失败；新提醒随后又发送一次。
+
+同时，无关的任务开始设置变化会把已失败截止提醒的 attempts 从 1 清成 0、投递失败日志从 1 清成 0，并把原本 60 秒后的重试改成立即可重试。
+
+当前 `ReminderService.reconcileForSettings()` 使用稳定业务身份（`kind + owner + 目标/时间块 + referenceAt + lead`，不含主通道和由免打扰推导的触发时刻）与已有提醒记录分组，再逐组对账：
+
+- **正在投递**（`lease_until > now`）的 PENDING：不删除、不改配置/attempts/日志/租约；只清理同一 occurrence 的空闲重复行，并让该在途行占用当前 `dedupe_key` 以阻止扫描在投递期间插入第二条。释放租约后的成功写库可以正常完成。
+- **未受影响的 PENDING**：候选的 dedupe_key、channel/channels、trigger、title 等完全一致时不执行任何 UPDATE，因此原 ID、attempts、失败日志、next_attempt_at 原样保留。只改 `startLeadMinutes` 时 deadline 群组走这条路径。
+- **仍有效但配置变化的空闲 PENDING**：原地更新（新通道、新触发时刻、新去重键等），保留原 ID、attempts 和全部历史日志；`channel_index` 映射到新通道列表。已失败过的提醒（attempts > 0）保留原重试时间；新触发时刻更晚时取较晚者，保证不提前发送。从未尝试过的延期提醒（attempts = 0）才根据新规则重新计算有效到期时间，例如关闭免打扰后同一个 deferred 行立即到期。
+- **新规则不再需要的空闲 PENDING**（例如旧的任务开始提前量）：置为 `MUTED` 保留历史，同时删除它的 `reminder.created` Outbox；不会清除 attempts 或日志。其旧 BullMQ job 到期执行只会返回 `muted`/no-op。
+- **已投递/失败的终态记录**：如果同一 occurrence 仍需要存在，则对齐到当前候选的通道/去重键（不改变状态、attempts、投递日志和 delivered 信息），使后续扫描不会因换通道而再次创建并发送同一业务提醒；同一 occurrence 的重复终态行在键冲突时归档到 `superseded:<id>`。
+
+对于**同一 occurrence 且因免打扰被延期**的 PENDING，`next_attempt_at` 会被原地提前，旧 Outbox 保留；Worker 每个 tick 的 `recoverDueDeliveries()` 若发现数据库已到期而相同 jobId 仍处于 BullMQ `delayed`，会调用 `job.promote()` 将其提回 waiting，再按数据库新的有效时间投递。这样既保留原记录，也解决上一轮“关闭免打扰后仍等次日 08:00”的问题。
+
+### 2. 保留失败记录、重试次数和重试时间
+
+`ReminderService` 不再删除其他 PENDING 记录，也不再对未受影响的记录做任何写操作。`updatePendingFromCandidate()` 只在确有差异时更新受影响字段；`suppressPending()` 仅对真正不再需要的空闲 PENDING 置 `MUTED` 并删除 Outbox，**不会删除 reminder 行及其 `reminder_deliveries`**。因此失败记录、总 attempts、`last_error`、已存在的 `next_attempt_at` 均被保留。
+
+新增回归测试锁定两个审查场景：
+
+- **在途截止提醒 + 修改任务开始提前量**：通知网关被 gate 暂停，期间调用 `updateSettings({startLeadMinutes:20})`，原截止提醒仍只有一个 PENDING 记录、旧 Outbox 仍在；放行后只产生一次 accepted 日志，状态 DELIVERED，没有重复提醒。
+- **失败一次后 + 修改任务开始提前量**：原 deadline 提醒 ID 不变，attempts 仍为 1、失败日志仍为 1、next_attempt_at 完全一致、last_error 一致；到原重试时间允许成功，成功日志与失败日志累计为 2，不丢历史。
+
+### 3. 旧队列任务在数据库领取时校验 next_attempt_at，并按绝对时间延期
+
+旧版入队的 BullMQ job 保存的是当时的内置 `exponential 1s` 退避配置。仅靠 Worker 的自定义 `backoffStrategy` 无法改变旧 job 的已存 opts，因此它会在数据库 `next_attempt_at` 之前执行。
+
+最终修复分两层：
+
+1. `DeliveryService.deliver()` 的原子领取 SQL 增加 `AND (next_attempt_at IS NULL OR next_attempt_at <= $now)`；未到期不会领取、不会调用通知网关。若未领取后读到 PENDING 且未到期，返回 `{status:'deferred', reason:'retry_not_due', retryAt:<数据库 next_attempt_at>}`，attempts、投递日志、last_error 均不变。
+2. `createEventHandler(job, token)` 对 `retry/deferred/in_progress` 统一调用 `job.moveToDelayed(Date.parse(retryAt), token)`，随后抛 BullMQ 的 `DelayedError`。这使用绝对时间，不依赖 job 自身的 backoff 类型；旧队列任务的 `exponential 1s` 也会被覆盖为数据库要求的剩余毫秒数。`retryAfterMs` 与 Worker `backoffStrategy` 保留为无法手动延期时的兜底。
+
+真实 Redis/BullMQ 验证：要求 60 秒后重试的提醒，在首轮失败后 3.5 秒仍为 PENDING、attempts=1，Webhook 无提前调用；第四轮另将 `exponential delay=1000` 的旧任务加入真实 BullMQ 队列且数据库设置 `next_attempt_at=now+60s`，2.5 秒后 job 状态仍为 `delayed`、`job.delay≈59977ms`、`attemptsMade=0`、通知网关调用 0 次，reminder 仍为 PENDING、attempts=0、next_attempt_at 未改变。旧 delayed job 的 `promote()` 也已在真实 BullMQ 上验证 delayed→waiting。
+
+第四轮最终测试：默认 `npm test` **54 项通过、2 项 PostgreSQL 可选测试跳过**；设置 `TEST_DATABASE_URL` 后 **56 项全部通过**；`npm run build` 通过。真实 PostgreSQL 16 与 Redis 7 测试服务已在验证后清理。

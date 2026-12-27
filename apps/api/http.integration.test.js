@@ -158,7 +158,8 @@ test('HTTP 提醒接口：设置默认值与校验、确认与静音、owner 隔
   assert.equal(listed.statusCode, 200, listed.body)
   const reminders = listed.json().reminders
   assert.ok(reminders.length >= 1)
-  const target = reminders[0]
+  const target = reminders.find(reminder => reminder.status === 'PENDING')
+  assert.ok(target, '规则变更后应仍有新建的 PENDING 提醒可确认/静音')
 
   const acked = await app.inject({
     method: 'POST',

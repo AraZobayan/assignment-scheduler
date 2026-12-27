@@ -135,6 +135,10 @@ export class OutboxRelay {
               typeof existing.getState === 'function' ? await existing.getState() : existing.state
             if ((state === 'failed' || state === 'completed') && typeof existing.remove === 'function') {
               await existing.remove()
+            } else if (state === 'delayed' && typeof existing.promote === 'function') {
+              // 规则修改把同一 reminder 的 next_attempt_at 提前后，旧 BullMQ job
+              // 仍可能按原延迟时刻挂着。恢复扫描确认数据库已到期，立即提升回 wait。
+              await existing.promote()
             }
           }
         }

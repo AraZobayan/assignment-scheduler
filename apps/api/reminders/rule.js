@@ -263,6 +263,37 @@ export function canonicalReminderDedupeKey(row) {
 }
 
 /**
+ * 同一业务提醒的稳定身份，不包含主通道和免打扰推导出的触发时刻。
+ * 设置修改时用它与已有记录一一匹配，从而只更新受影响的内容，保留 ID、
+ * attempts、投递日志和未受影响的重试时间。
+ */
+export function reminderOccurrenceKey({
+  owner,
+  kind,
+  assignmentId,
+  itemId,
+  taskId,
+  referenceAt,
+  leadMinutes,
+}) {
+  const target = kind === 'task_start' ? [itemId ?? '', taskId ?? ''] : [assignmentId ?? '']
+  return ['occurrence', kind, owner, ...target, iso(referenceAt), leadMinutes].join('|')
+}
+
+export function reminderOccurrenceKeyFromRow(row) {
+  if (row.kind !== 'deadline' && row.kind !== 'task_start') return null
+  return reminderOccurrenceKey({
+    owner: row.owner_id,
+    kind: row.kind,
+    assignmentId: row.assignment_id,
+    itemId: row.item_id,
+    taskId: row.task_id,
+    referenceAt: row.reference_at,
+    leadMinutes: row.lead_minutes,
+  })
+}
+
+/**
  * 纯计算：一个 ACTIVE 排期在给定规则下应持久化哪些提醒。
  * - deadline：每份作业的每个提前量；
  * - task_start：每个实际排入时间块开始前。
@@ -295,6 +326,13 @@ export function plannedRemindersForSchedule(record, settings, now = new Date()) 
         leadMinutes,
         channel: primary,
         channels,
+        occurrenceKey: reminderOccurrenceKey({
+          owner: record.owner,
+          kind: 'deadline',
+          assignmentId: assignment.id,
+          referenceAt: referenceMs,
+          leadMinutes,
+        }),
         // 截止提醒是“这一份作业的截止时间”的业务提醒，不随排期周重新生成。
         // 同一用户把同一份作业放进多个 ACTIVE 周计划时仍只保留一条。
         dedupeKey: deadlineDedupeKey({
@@ -332,6 +370,15 @@ export function plannedRemindersForSchedule(record, settings, now = new Date()) 
         leadMinutes: settings.startLeadMinutes,
         channel: primary,
         channels,
+        occurrenceKey: reminderOccurrenceKey({
+          owner: record.owner,
+          kind: 'task_start',
+          assignmentId: item.assignmentId,
+          itemId: item.id,
+          taskId: item.taskId,
+          referenceAt: referenceMs,
+          leadMinutes: settings.startLeadMinutes,
+        }),
         // 任务开始提醒按实际时间块去重；不同周的不同时间块各有自己的提醒。
         dedupeKey: taskStartDedupeKey({
           owner: record.owner,

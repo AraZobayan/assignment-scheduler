@@ -137,7 +137,7 @@ test('提醒持久化：DRAFT 不生成，ACTIVE 一次性生成 3 条提醒与 
   ])
 })
 
-test('提醒设置：默认规则落库、部分更新跨实例持久化、规则变更重算未来提醒', async t => {
+test('提醒设置：默认规则落库、部分更新跨实例持久化、规则变更增量替换提醒', async t => {
   const context = await setup(t, { settings: undefined })
   const first = await context.reminderService.getSettings(context.owner)
   assert.deepEqual(first.leadMinutes, [1440, 60])
@@ -161,13 +161,16 @@ test('提醒设置：默认规则落库、部分更新跨实例持久化、规�
 
   const reread = await new ReminderService({ database: context.database }).getSettings(context.owner)
   assert.deepEqual(reread, updated)
-  const reminders = await context.reminderService.list(context.owner)
-  // 旧 3 条未投递被新规则替代；新规则只剩 1 条顺延到 08:00 的 deadline。
-  assert.equal(reminders.length, 1)
-  assert.equal(reminders[0].kind, 'deadline')
-  assert.equal(reminders[0].leadMinutes, 90)
-  assert.equal(reminders[0].triggerAt, '2027-02-11T00:00:00.000Z')
-  assert.deepEqual(reminders[0].channels, ['email', 'in_app'])
+  const allReminders = await context.reminderService.list(context.owner)
+  const pending = allReminders.filter(reminder => reminder.status === 'PENDING')
+  // 旧 3 条因规则不再生效而保留为 MUTED 历史；新规则只多出 1 条顺延到 08:00 的 deadline。
+  assert.equal(allReminders.length, 4)
+  assert.equal(allReminders.filter(reminder => reminder.status === 'MUTED').length, 3)
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].kind, 'deadline')
+  assert.equal(pending[0].leadMinutes, 90)
+  assert.equal(pending[0].triggerAt, '2027-02-11T00:00:00.000Z')
+  assert.deepEqual(pending[0].channels, ['email', 'in_app'])
 })
 
 test('投递：主通道成功、重复消费不再发；确认与静音互不混淆', async t => {
@@ -536,7 +539,7 @@ async function setupDeferredDeadline(t) {
   }
 }
 
-test('延期提醒重建：关闭免打扰后旧 08:00 等待被删除，新提醒立即到期并可投递', async t => {
+test('延期提醒增量更新：关闭免打扰保留同一提醒 ID/Outbox，只把有效待投时间提前', async t => {
   const context = await setupDeferredDeadline(t)
   context.setNow('2027-02-11T15:10:00.000Z')
   const updated = await context.reminderService.updateSettings(context.owner, {
@@ -545,7 +548,7 @@ test('延期提醒重建：关闭免打扰后旧 08:00 等待被删除，新提�
   assert.equal(updated.quietHours, null)
   const reminders = await context.reminderService.list(context.owner)
   assert.equal(reminders.length, 1)
-  assert.notEqual(reminders[0].id, context.before.id)
+  assert.equal(reminders[0].id, context.before.id)
   assert.equal(reminders[0].triggerAt, '2027-02-11T13:30:00.000Z')
   assert.equal(
     reminders[0].nextAttemptAt,
@@ -554,11 +557,12 @@ test('延期提醒重建：关闭免打扰后旧 08:00 等待被删除，新提�
   )
   assert.equal(reminders[0].status, 'PENDING')
   const { rows: oldOutbox } = await context.database.query(
-    `SELECT COUNT(*)::int AS count FROM outbox
+    `SELECT event_key, dispatched_at, available_at FROM outbox
      WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
     [context.before.id],
   )
-  assert.equal(oldOutbox[0].count, 0)
+  assert.equal(oldOutbox.length, 1)
+  assert.equal(oldOutbox[0].event_key, `reminder.created:${context.before.id}`)
 
   const delivered = await context.delivery.deliver(reminders[0].id, {
     now: '2027-02-11T15:10:00.000Z',
@@ -567,7 +571,7 @@ test('延期提醒重建：关闭免打扰后旧 08:00 等待被删除，新提�
   assert.equal(context.calls.length, 1)
 })
 
-test('延期提醒重建：修改提前量和通道后旧延期行及其 Outbox 被回收，只保留一条新规则提醒', async t => {
+test('延期提醒增量更新：修改提前量/通道停用旧行并保留历史，新规则只生成一条 PENDING', async t => {
   const context = await setupDeferredDeadline(t)
   context.setNow('2027-02-11T15:10:00.000Z')
   await context.reminderService.updateSettings(context.owner, {
@@ -576,12 +580,16 @@ test('延期提醒重建：修改提前量和通道后旧延期行及其 Outbox 
     channels: ['email'],
   })
   const reminders = await context.reminderService.list(context.owner)
-  assert.equal(reminders.length, 1)
-  assert.notEqual(reminders[0].id, context.before.id)
-  assert.equal(reminders[0].leadMinutes, 10)
-  assert.deepEqual(reminders[0].channels, ['email', 'in_app'])
-  assert.equal(reminders[0].triggerAt, '2027-02-11T15:45:00.000Z')
-  assert.equal(reminders[0].nextAttemptAt, reminders[0].triggerAt)
+  const pending = reminders.filter(reminder => reminder.status === 'PENDING')
+  const old = reminders.find(reminder => reminder.id === context.before.id)
+  assert.equal(reminders.length, 2)
+  assert.equal(pending.length, 1)
+  assert.notEqual(pending[0].id, context.before.id)
+  assert.equal(old.status, 'MUTED')
+  assert.equal(pending[0].leadMinutes, 10)
+  assert.deepEqual(pending[0].channels, ['email', 'in_app'])
+  assert.equal(pending[0].triggerAt, '2027-02-11T15:45:00.000Z')
+  assert.equal(pending[0].nextAttemptAt, pending[0].triggerAt)
 
   const { rows: oldOutbox } = await context.database.query(
     `SELECT COUNT(*)::int AS count FROM outbox
@@ -589,11 +597,193 @@ test('延期提醒重建：修改提前量和通道后旧延期行及其 Outbox 
     [context.before.id],
   )
   assert.equal(oldOutbox[0].count, 0)
-  const delivered = await context.delivery.deliver(reminders[0].id, {
-    now: reminders[0].triggerAt,
+  const delivered = await context.delivery.deliver(pending[0].id, {
+    now: pending[0].triggerAt,
   })
   assert.equal(delivered.status, 'delivered')
   assert.equal(delivered.deliveredChannel, 'email')
   assert.equal(context.calls.length, 1)
   assert.equal(context.calls[0].channel, 'email')
+})
+
+test('设置更新不打断在途提醒：修改任务开始提前量时，投递中的截止提醒不被删除且只成功一次', async t => {
+  const { database, owner, reminders } = await activateAndScan(t)
+  const target = reminders.find(
+    reminder => reminder.kind === 'deadline' && reminder.leadMinutes === 60,
+  )
+  const oldTaskStart = reminders.find(reminder => reminder.kind === 'task_start')
+  assert.ok(target)
+  assert.ok(oldTaskStart)
+
+  let releaseSend
+  const sendGate = new Promise(resolve => {
+    releaseSend = resolve
+  })
+  let signalEntered
+  const sendEntered = new Promise(resolve => {
+    signalEntered = resolve
+  })
+  const { notifiers, calls } = createNotifiers({
+    webpush: async reminder => {
+      if (reminder.id === target.id) {
+        signalEntered()
+        await sendGate
+      }
+      return { accepted: true, providerMessageId: 'push-ok' }
+    },
+  })
+  const delivery = new DeliveryService({ database, notifiers })
+  const pendingDelivery = delivery.deliver(target.id, { now: target.triggerAt })
+  await sendEntered
+
+  const before = (
+    await database.query('SELECT * FROM reminders WHERE id = $1', [target.id])
+  ).rows[0]
+  assert.equal(before.status, 'PENDING')
+  assert.ok(new Date(before.lease_until).getTime() > Date.parse(target.triggerAt))
+
+  const updateNow = Date.parse('2027-02-08T00:10:00.000Z')
+  const settingsService = new ReminderService({
+    database,
+    now: () => new Date(updateNow),
+  })
+  await settingsService.updateSettings(owner, { startLeadMinutes: 20 })
+
+  const during = await new ReminderService({ database }).list(owner)
+  const sameDeadline = during.find(reminder => reminder.id === target.id)
+  assert.ok(sameDeadline, '正在投递的截止提醒必须保留原记录')
+  assert.equal(sameDeadline.status, 'PENDING')
+  assert.ok(sameDeadline.nextAttemptAt)
+  const matchingDeadlines = during.filter(
+    reminder =>
+      reminder.kind === 'deadline' &&
+      reminder.assignmentId === target.assignmentId &&
+      reminder.leadMinutes === 60 &&
+      reminder.status !== 'MUTED',
+  )
+  assert.equal(matchingDeadlines.length, 1)
+  assert.equal(matchingDeadlines[0].id, target.id)
+
+  const oldTaskAfter = during.find(reminder => reminder.id === oldTaskStart.id)
+  assert.equal(oldTaskAfter.status, 'MUTED')
+  const newTaskStarts = during.filter(
+    reminder => reminder.kind === 'task_start' && reminder.status === 'PENDING',
+  )
+  assert.ok(newTaskStarts.length > 0)
+  assert.ok(newTaskStarts.every(reminder => reminder.leadMinutes === 20))
+  const { rows: outbox } = await database.query(
+    `SELECT COUNT(*)::int AS count FROM outbox
+     WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
+    [target.id],
+  )
+  assert.equal(outbox[0].count, 1)
+
+  releaseSend()
+  const delivered = await pendingDelivery
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(calls.length, 1)
+  const after = (await new ReminderService({ database }).list(owner)).find(
+    reminder => reminder.id === target.id,
+  )
+  assert.equal(after.status, 'DELIVERED')
+  assert.equal(after.attempts, 1)
+  const { rows: logs } = await database.query(
+    `SELECT COUNT(*)::int AS count FROM reminder_deliveries
+     WHERE reminder_id = $1 AND outcome = 'accepted'`,
+    [target.id],
+  )
+  assert.equal(logs[0].count, 1)
+})
+
+test('设置增量对账：只改任务开始提前量时，截止提醒保留原 ID、失败日志、attempts 与重试时间', async t => {
+  const { database, owner, reminders } = await activateAndScan(t)
+  const target = reminders.find(
+    reminder => reminder.kind === 'deadline' && reminder.leadMinutes === 60,
+  )
+  assert.ok(target)
+
+  let shouldFail = true
+  const { notifiers, calls } = createNotifiers({
+    webpush: async reminder => {
+      if (reminder.id === target.id && shouldFail) throw new Error('temporary HTTP 503')
+      return { accepted: true, providerMessageId: 'push-ok' }
+    },
+  })
+  const delivery = new DeliveryService({
+    database,
+    notifiers,
+    retryBaseMs: 60_000,
+  })
+  const first = await delivery.deliver(target.id, { now: target.triggerAt })
+  assert.equal(first.status, 'retry')
+  assert.equal(calls.length, 1)
+  const before = (
+    await database.query('SELECT * FROM reminders WHERE id = $1', [target.id])
+  ).rows[0]
+  assert.equal(before.attempts, 1)
+  assert.ok(before.next_attempt_at)
+  const beforeLogs = (
+    await database.query(
+      'SELECT COUNT(*)::int AS count FROM reminder_deliveries WHERE reminder_id = $1',
+      [target.id],
+    )
+  ).rows[0].count
+  assert.equal(beforeLogs, 1)
+
+  const settingsService = new ReminderService({
+    database,
+    now: () => new Date('2027-02-08T00:10:00.000Z'),
+  })
+  await settingsService.updateSettings(owner, { startLeadMinutes: 20 })
+
+  const afterRow = (
+    await database.query('SELECT * FROM reminders WHERE id = $1', [target.id])
+  ).rows[0]
+  assert.ok(afterRow, '原截止提醒 ID 必须保留')
+  assert.equal(afterRow.status, 'PENDING')
+  assert.equal(afterRow.attempts, 1)
+  assert.equal(afterRow.next_attempt_at.getTime(), before.next_attempt_at.getTime())
+  assert.equal(afterRow.last_error, before.last_error)
+  const afterLogs = (
+    await database.query(
+      'SELECT COUNT(*)::int AS count FROM reminder_deliveries WHERE reminder_id = $1',
+      [target.id],
+    )
+  ).rows[0].count
+  assert.equal(afterLogs, 1)
+
+  const remindersAfter = await new ReminderService({ database }).list(owner)
+  assert.equal(
+    remindersAfter.filter(
+      reminder =>
+        reminder.kind === 'deadline' &&
+        reminder.assignmentId === target.assignmentId &&
+        reminder.leadMinutes === 60 &&
+        reminder.status !== 'MUTED',
+    ).length,
+    1,
+  )
+  const { rows: outbox } = await database.query(
+    `SELECT COUNT(*)::int AS count FROM outbox
+     WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
+    [target.id],
+  )
+  assert.equal(outbox[0].count, 1)
+
+  shouldFail = false
+  const delivered = await delivery.deliver(target.id, {
+    now: before.next_attempt_at.toISOString(),
+  })
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(delivered.reminder.attempts, 2)
+  assert.equal(calls.length, 2)
+  const { rows: outcomes } = await database.query(
+    `SELECT outcome, COUNT(*)::int AS count FROM reminder_deliveries
+     WHERE reminder_id = $1 GROUP BY outcome ORDER BY outcome`,
+    [target.id],
+  )
+  assert.deepEqual(outcomes, [
+    { outcome: 'accepted', count: 1 },
+    { outcome: 'retryable_failure', count: 1 },
+  ])
 })
