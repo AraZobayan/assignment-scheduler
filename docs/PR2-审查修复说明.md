@@ -111,7 +111,7 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 - `apps/worker/processor.js` 是可直接测试的事件处理器：
   - `schedule.accepted` → `materializeSchedule`（唯一键保证重放不重复建提醒）；
   - `reminder.created` → `DeliveryService.deliver`（终态记录直接返回，不再调用通道）；
-  - 可重试失败抛出错误，由 BullMQ 的 `attempts / backoff` 重试。
+  - 可重试失败或免打扰顺延时抛出带 `retryAfterMs` 的错误，由 Worker 的 BullMQ 自定义退避策略按数据库 `next_attempt_at` 精确重试。
 - `apps/worker/main.js` 同时运行事件 Worker 与原有 `development-probe` Worker；创建 `assignment-events` 队列、OutboxRelay、ReminderService、DeliveryService，注册 `completed/failed/error` 日志与优雅关闭。
 - 队列：`OUTBOX → BullMQ(assignment-events) → Worker`；Redis 只是投递通道，不是唯一事实来源。
 
@@ -127,7 +127,7 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 
 - `reminders/delivery.js`：
   - `webpush` / `email` 是通用 JSON webhook 适配器（`REMINDER_WEBPUSH_URL` / `REMINDER_EMAIL_URL` 及可选 `_TOKEN`）；`in_app` 始终可用，作为最终兜底；
-  - 每个通道对 408/429/5xx 或网络错误可重试（默认 3 次、指数退避）；其它 4xx 为永久失败，立即转下一通道；
+  - 每个通道对 408/429/5xx 或网络错误可重试（默认 3 次、指数退避，并把真实 `next_attempt_at` 换算为 BullMQ 延迟）；其它 4xx 为永久失败，立即转下一通道；
   - 状态：`PENDING → DELIVERED`（主通道接受）、`FALLBACK_DELIVERED`（降级通道接受）、`MUTED`、`FAILED`（全通道失败）；`next_attempt_at`、`attempts`、`last_error`、`delivered_channel`、`delivered_at` 与日志都持久化；
   - 以 `lease_until` 租约领取；租约过期可被恢复扫描接管；
   - HTTP 请求带稳定 `Idempotency-Key`，但按设计只承诺至少一次，不把通道接受说成用户已读，也不承诺外部恰好一次。
@@ -143,8 +143,8 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 
 ### 测试与构建
 
-- 新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试（设置 `TEST_DATABASE_URL` 后启用）。
-- `npm test`：38 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 40 项全部通过。
+- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项回归测试（当前设置 `TEST_DATABASE_URL` 后启用全部 PostgreSQL 测试）。
+- `npm test`：43 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 45 项全部通过。
 - `npm run build`：`tsc --noEmit` 与 Vite 生产构建通过。
 - 已用 `docker compose up -d --wait` 启动真实 PostgreSQL 16 / Redis 7，运行 API + Worker 端到端：接受排期后 Worker 经 BullMQ 处理，未配置外部通道时两条即时提醒落为 `FALLBACK_DELIVERED` / `in_app`，一条未来提醒保持 `PENDING`。
 
@@ -159,3 +159,43 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 不要再用旧 PR #2 的 `apps/api/schedules/repository.js` 覆盖本分支；它包含数据库迁移、条件更新和 PGlite 事务修复。升级已有数据库无需手工删表：启动时 `openDatabase()` 会执行幂等建表及 `outbox` 旧列回填。
 
 > 范围说明：本次补齐的是提醒的后端规则、持久化、HTTP API 和 Worker；Web 端尚未新增提醒页面。外部 Web Push/邮件通过通用 webhook 接入，未配置时使用应用内兜底并由 `GET /api/reminders` 提供数据。
+
+## 七、第二轮审查反馈修复
+
+### 1. 外部通知不再接收 owner 身份凭据
+
+原 `DeliveryService` 把内部 `reminderView(row)` 直接交给通知适配器，其中包含 `owner`；通知网关因此拿到了与 `scheduler_owner` Cookie 相同的身份值。这是不必要的凭据外泄。
+
+现在在 `reminders/service.js` 增加 `reminderNotificationView(row)`，由 `DeliveryService` 调用通道时传入。它采用**白名单投影**，只有 `id, kind, assignmentId, taskId, itemId, course, title, referenceAt, triggerAt, leadMinutes`，不包含 `owner`、排期 ID、版本、ACK 或投递重试等内部字段。以后内部视图新增字段也不会自动泄漏。对应 HTTP 测试会校验实际发送的 JSON 不含 owner 或 scheduleId。
+
+### 2. 同一作业跨周不再重复截止提醒
+
+原截止提醒去重键包含 `scheduleId + scheduleVersion`，同一份已确认作业分别进入两个不同周的 ACTIVE 计划后，自然键不同，会生成并投递两条相同截止提醒。
+
+现在 `reminders/rule.js` 中：
+
+- `deadline` 自然键改为 `owner + assignmentId + dueAt + leadMinutes + 主通道`，不包含排期 ID/版本；
+- `task_start` 自然键为 `owner + item.id + taskId + 开始时刻 + startLeadMinutes + 主通道`，仍按真实时间块去重。
+
+数据库的 `reminders.dedupe_key` 唯一约束继续保证并发扫描/事件重放时只有第一条写入、只有第一条 Outbox 事件。测试创建两个不同周且都包含同一作业的 ACTIVE 计划，确认两条截止提前量规则各一条提醒、两处不同周时间块各有一次开始提醒，并实际投递验证调用次数。
+
+### 3. 在真正投递时再次检查免打扰
+
+原 `computeReminderTrigger` 只围绕“原定触发时刻”处理免打扰：若原定 21:30 不在免打扰内，23:00 才被接受/恢复扫描时就会立即补发，尽管 23:00 已在 22:00–08:00 窗口内。
+
+`reminders/rule.js` 新增纯函数 `deferForQuietHours(time, quietHours)`。`DeliveryService.deliver()` 取得租约后、调用任何通道前读取当前规则；如果当前时刻在窗口内，不调用通道、不增加 attempts、不写投递失败日志，只把 `next_attempt_at` 设为窗口结束并释放租约，返回 `status: 'deferred'`。Worker 把它作为可重试错误交回 BullMQ；到窗口结束后再次投递前会重新判断当前规则。正常到期作业、人工补投和重启恢复共用这一检查。
+
+### 4. BullMQ 重试延迟与数据库 next_attempt_at 对齐
+
+原 `EVENT_JOB_OPTIONS` 固定使用 BullMQ 内置指数退避 `{type:'exponential', delay:1000}`，没有读取 `REMINDER_RETRY_BASE_MS` 和数据库的 `next_attempt_at`；例如配置 60 秒，首次 503 后约 1.1 秒就重试。
+
+现在：
+
+- `reminders/delivery.js` 计算并持久化 `next_attempt_at`（从 `REMINDER_RETRY_BASE_MS` 起指数退避；免打扰取窗口结束）；
+- `apps/worker/processor.js` 把 `retryAt - now` 作为 `retryAfterMs` 附加到抛出的错误；
+- `apps/api/outbox/relay.js` 的 job backoff 类型为自定义 `database-retry-at`；
+- `apps/worker/main.js` 给事件 Worker 配置 `settings.backoffStrategy = createRetryBackoff()`，遇到带 `retryAfterMs` 的错误就返回该毫秒数；其他未预期错误才按基数做有限指数退避。
+
+因此 BullMQ 的延迟与数据库 `next_attempt_at` 使用同一时刻。已用真实 Redis/BullMQ 验证：首轮抛 `retryAfterMs=60000` 后，1.6 秒时 job 仍为 `delayed`、尝试次数仍为 1、delay 精确为 60000ms；单元测试同时覆盖配置 60 秒和免打扰 9 小时（32400000ms）。
+
+还用真实 API + Worker 跑了第二轮端到端场景：配置 `REMINDER_RETRY_BASE_MS=60000` 并让模拟 Webhook 对首轮请求返回 HTTP 503。两条即时提醒在首轮失败后 3.5 秒仍为 `PENDING`、`attempts=1`、`next_attempt_at - updated_at=60000ms`，Webhook 调用次数没有增加；抓到的请求只含 10 个展示字段，没有 `owner` 或 `scheduleId`。验证结束后已清理 Docker 测试容器和卷。

@@ -88,9 +88,12 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 - 每个作业截止前 `1440`、`60` 分钟各一条（`deadline`）；
 - 每个已排时间块开始前 `10` 分钟一条（`task_start`）；
 - 通道顺序 `webpush → email → in_app`；`in_app` 永远保留在最后作为降级；
-- 默认不启用免打扰。设置后，`quietHours` 格式为 `{start:"22:00", end:"08:00", timeZone:"Asia/Shanghai"}`，落在此窗口内的触发时刻顺延到窗口结束。
+- 默认不启用免打扰。设置后，`quietHours` 格式为 `{start:"22:00", end:"08:00", timeZone:"Asia/Shanghai"}`，原定触发时刻落入窗口会顺延；**真正领取/补发时若当前正处在此窗口，也会再次顺延到窗口结束**。
 
-同一个 `schedule + 版本 + 规则 + 目标时刻 + 通道` 有稳定的自然去重键；重复扫描、接受事件重投或 Worker 重启都不会重复生成业务提醒。规则修改会删除尚未到期的旧规则 PENDING 提醒并按新规则重新生成，已投递、失败和历史记录保留。
+- 截止提醒（`deadline`）按 `owner + assignmentId + 截止时间 + leadMinutes + 主通道` 去重，不包含排期 ID。同一份作业进入两个不同周的 ACTIVE 计划时，相同截止时间的同一提前量仍只有一条提醒。
+- 任务开始提醒（`task_start`）按 `owner + 时间块（itemId/taskId/开始时间）+ leadMinutes + 主通道` 去重；不同周的不同时间块各自提醒。
+
+重复扫描、接受事件重投或 Worker 重启都不会重复生成业务提醒。规则修改会删除尚未到期的旧规则 PENDING 提醒并按新规则重新生成，已投递、失败和历史记录保留。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -107,8 +110,10 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 1. 接受草稿写 `schedule.accepted` Outbox。
 2. Worker 轮询 Outbox，按 `available_at` 到点转发到 BullMQ `assignment-events` 队列。入队成功后才记 `dispatched_at`；失败则保留待转发。
 3. `schedule.accepted` 处理器幂等生成 Reminder 和 `reminder.created` Outbox；Worker 每分钟扫描所有 ACTIVE 计划补齐遗漏。
-4. `reminder.created` 处理器按通道顺序投递。可重试失败默认每通道最多 3 次、指数退避；主通道耗尽后在同一作业内继续降级，全部失败才置 `FAILED` 并保留错误。
+4. `reminder.created` 处理器先检查用户当前免打扰设置：若当前处于免打扰则不改状态、不调用通道，只把 `next_attempt_at` 写到窗口结束。否则按通道顺序投递；可重试失败默认每通道最多 3 次、指数退避，主通道耗尽后在同一作业内继续降级，全部失败才置 `FAILED` 并保留错误。
 5. Worker 启动及每个 tick 都会调用恢复扫描：Redis 清空或任务丢失后，按数据库中仍 `PENDING` 且到期的 Reminder 用原 Outbox ID 作为 BullMQ `jobId` 补投；重复消费不会再次调用已进入终态的通道。
+
+重试不是只靠 BullMQ 自己的固定退避：事件处理器把 `retryAt - now` 作为 `retryAfterMs` 抛给 BullMQ，Worker 的 `backoffStrategy` 使用该值；它来自数据库 `next_attempt_at`。因此 `REMINDER_RETRY_BASE_MS=60000` 的首个 HTTP 503 会在约 60 秒后才重试，免打扰顺延也沿用同一个精确时间。
 
 这是**至少一次投递**：数据库事务保证业务状态与 Outbox 一致，BullMQ jobId 与数据库唯一键减少重复。外部通道已接受但进程在落盘前崩溃的极端窗口仍可能重复，HTTP 适配器会携带稳定的 `Idempotency-Key` 供供应商去重，不宣称外部“恰好一次”。
 
@@ -120,13 +125,13 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 | `REMINDER_EMAIL_URL`、`REMINDER_EMAIL_TOKEN` | 未配置 | 邮件网关地址与可选 Bearer Token |
 | `REMINDER_HTTP_TIMEOUT_MS` | `8000` | 单次通道超时 |
 | `REMINDER_MAX_ATTEMPTS` | `3` | 每个通道最大尝试次数 |
-| `REMINDER_RETRY_BASE_MS` | `1000` | 指数退避基数 |
+| `REMINDER_RETRY_BASE_MS` | `1000` | 每次失败写 `next_attempt_at` 的指数退避基数；BullMQ 按该时间延迟 |
 | `REMINDER_LEASE_MS` | `30000` | Reminder 投递租约，过期后可由恢复扫描接管 |
 | `WORKER_TICK_MS` | `60000` | Worker 扫描/转发周期，最小 1000 |
 | `WORKER_CONCURRENCY` | `4` | 事件 Worker 并发数 |
 | `REDIS_URL` 或 `REDIS_HOST/REDIS_PORT/REDIS_PASSWORD/REDIS_DB` | `127.0.0.1:6379` | BullMQ Redis 连接 |
 
-Webhook 请求体为 `{type:"reminder.delivery", channel, attempt, idempotencyKey, reminder}`，`Idempotency-Key` 请求头为 `reminderId:channel`；返回任意 2xx 视为通道接受，408/429/5xx 可重试，其余 4xx 视为该通道永久失败并转下一通道。
+Webhook 请求体为 `{type:"reminder.delivery", channel, attempt, idempotencyKey, reminder}`，其中 `reminder` 只含白名单字段 `id, kind, assignmentId, taskId, itemId, course, title, referenceAt, triggerAt, leadMinutes`。**不会发送 `owner`、`scheduler_owner` Cookie 值、排期 ID 或其他内部投递状态**。`Idempotency-Key` 请求头为 `reminderId:channel`；返回任意 2xx 视为通道接受，408/429/5xx 可重试，其余 4xx 视为该通道永久失败并转下一通道。
 
 当前 Web 界面覆盖导入与确认；本分支补全了提醒的后端规则、持久化、HTTP API 与 Worker，尚未新增提醒页面。应用内兜底数据可从 `GET /api/reminders` 读取；`in_app` 适配器接受后状态为 `FALLBACK_DELIVERED`。
 
@@ -137,7 +142,7 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 38 项通过、2 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+默认 `npm test` 使用内存 PGlite，共 43 项通过、2 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
 PowerShell：
 
@@ -158,6 +163,10 @@ TEST_DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/schedule
 - 20 个同版本 PATCH：只有 1 个成功，不产生同一版本的两个快照；
 - 接受先提交、旧 PATCH 后保存：旧 PATCH 收到 409，不覆盖 `ACTIVE`；
 - DRAFT 不生成提醒；重复扫描、重复接受事件、重复投递事件保持幂等；
+- 同一作业进入两个不同周 ACTIVE 计划：相同截止提前量只提醒一次，不同时间块各自提醒；
+- 实际投递时处于免打扰（如原定 21:30、23:00 才补发）会顺延到次日 08:00；
+- 配置 `REMINDER_RETRY_BASE_MS=60000` 时，BullMQ 中任务保持 delayed 60 秒而不是约 1 秒；
+- 外部通知请求只含白名单展示字段，不包含 `owner` 或排期内部 ID；
 - 可重试失败先重试再降级；全通道失败保持 `FAILED`；Redis 数据丢失后从数据库恢复；
 - 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调。
 

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isUuid } from '../identity.js'
-import { ReminderError, reminderView } from './service.js'
+import { deferForQuietHours } from './rule.js'
+import { ReminderError, reminderNotificationView, reminderView } from './service.js'
 
 export class ChannelError extends Error {
   constructor(message, { retryable = true, statusCode = null, providerMessageId = null } = {}) {
@@ -191,10 +192,37 @@ export class DeliveryService {
     if (!claimed.rows[0]) return statusResult(await this.read(reminderId), reminderId)
 
     let reminder = claimed.rows[0]
-    let channelIndex = Number(reminder.channel_index) || 0
-    const channels = parseChannels(reminder)
     const claimedLease = leaseUntil
     const currentNowIso = () => nowDate.toISOString()
+    // 提前量只决定“原定触发时刻”。实际领取/补发时若用户此刻正在免打扰，
+    // 仍须顺延到窗口结束，不能把历史触发时间当作立即发送的许可。
+    const { rows: settingRows } = await this.database.query(
+      'SELECT settings FROM reminder_settings WHERE owner_id = $1',
+      [reminder.owner_id],
+    )
+    const quietHours = settingRows[0]?.settings?.quietHours ?? null
+    if (quietHours) {
+      const deferredUntil = deferForQuietHours(nowDate, quietHours)
+      if (deferredUntil.getTime() > nowDate.getTime()) {
+        const delayed = await this.database.query(
+          `UPDATE reminders
+           SET next_attempt_at = $2, lease_until = NULL, updated_at = $3
+           WHERE id = $1 AND status = 'PENDING' AND lease_until = $4
+           RETURNING *`,
+          [reminderId, deferredUntil.toISOString(), nowIso, claimedLease],
+        )
+        if (!delayed.rows[0]) return statusResult(await this.read(reminderId), reminderId)
+        return {
+          status: 'deferred',
+          reminderId,
+          retryAt: deferredUntil.toISOString(),
+          reason: 'quiet_hours',
+          reminder: reminderView(delayed.rows[0]),
+        }
+      }
+    }
+    let channelIndex = Number(reminder.channel_index) || 0
+    const channels = parseChannels(reminder)
 
     while (channelIndex < channels.length) {
       const channel = channels[channelIndex]
@@ -211,7 +239,7 @@ export class DeliveryService {
         if (!notifier || typeof notifier.send !== 'function') {
           throw new ChannelError(`通知通道 ${channel} 不可用`, { retryable: false })
         }
-        response = await notifier.send(reminderView(reminder), {
+        response = await notifier.send(reminderNotificationView(reminder), {
           attempt: attemptNo,
           idempotencyKey: `${reminderId}:${channel}`,
         })

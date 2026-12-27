@@ -52,6 +52,25 @@ export function reminderView(row) {
   }
 }
 
+/**
+ * 外部通知网关只拿到展示和跳转所需的投影；owner 是身份凭据，不能离开本系统。
+ * 这里采用白名单，而不是从 reminderView 中挑字段，避免以后新增内部字段时误泄漏。
+ */
+export function reminderNotificationView(row) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    assignmentId: row.assignment_id,
+    taskId: row.task_id ?? null,
+    itemId: row.item_id ?? null,
+    course: row.course,
+    title: row.title,
+    referenceAt: iso(row.reference_at),
+    triggerAt: iso(row.trigger_at),
+    leadMinutes: row.lead_minutes,
+  }
+}
+
 function settingsView(row) {
   return {
     ...row.settings,

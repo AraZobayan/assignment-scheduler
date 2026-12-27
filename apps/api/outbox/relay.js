@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto'
 
+// BullMQ 只保存类型；Worker 的 backoffStrategy 读取抛出的 retryAfterMs，
+// 该值直接由数据库 next_attempt_at 与当前时间计算。
+export const DATABASE_BACKOFF_TYPE = 'database-retry-at'
+
 export const EVENT_JOB_OPTIONS = Object.freeze({
   attempts: 20,
-  backoff: { type: 'exponential', delay: 1000 },
+  backoff: { type: DATABASE_BACKOFF_TYPE },
   removeOnComplete: { age: 86400, count: 1000 },
   removeOnFail: { age: 604800, count: 1000 },
 })

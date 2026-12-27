@@ -3,7 +3,7 @@ import { openDatabase } from '../api/database.js'
 import { OutboxRelay } from '../api/outbox/relay.js'
 import { createHttpNotifiers, DeliveryService } from '../api/reminders/delivery.js'
 import { ReminderService } from '../api/reminders/service.js'
-import { createEventHandler } from './processor.js'
+import { createEventHandler, createRetryBackoff } from './processor.js'
 import { connection, eventQueueName, queueName } from './queue.js'
 
 function positiveInteger(value, fallback, minimum = 1) {
@@ -35,6 +35,7 @@ const eventWorker = new Worker(eventQueueName, handleEvent, {
   connection,
   concurrency: positiveInteger(process.env.WORKER_CONCURRENCY, 4, 1),
   lockDuration: 60_000,
+  settings: { backoffStrategy: createRetryBackoff() },
 })
 // 保留最初的探针队列，npm run queue:probe 仍可用于检查 Redis/Worker 连通性。
 const probeWorker = new Worker(

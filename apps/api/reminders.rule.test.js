@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   ReminderSettingsError,
   computeReminderTrigger,
+  deferForQuietHours,
   defaultReminderSettings,
   isInQuietHours,
   normalizeReminderSettings,
@@ -70,6 +71,23 @@ test('提醒规则：免打扰时段会顺延到结束，非免打扰时间保�
   )
 })
 
+test('提醒规则：实际补发时正处于免打扰也会顺延到结束', () => {
+  const quiet = { start: '22:00', end: '08:00', timeZone: 'Asia/Shanghai' }
+  // 原定 21:30 不在免打扰内；23:00 才真正投递时必须顺延到次日 08:00。
+  assert.equal(
+    deferForQuietHours('2027-02-11T13:30:00.000Z', quiet).toISOString(),
+    '2027-02-11T13:30:00.000Z',
+  )
+  assert.equal(
+    deferForQuietHours('2027-02-11T15:00:00.000Z', quiet).toISOString(),
+    '2027-02-12T00:00:00.000Z',
+  )
+  assert.equal(
+    deferForQuietHours('2027-02-12T00:00:00.000Z', quiet).toISOString(),
+    '2027-02-12T00:00:00.000Z',
+  )
+})
+
 test('提醒规则：只计算未来目标，deadline 与 task_start 均可解释且去重键稳定', () => {
   const record = {
     id: '11111111-1111-4111-8111-111111111111',
@@ -119,5 +137,25 @@ test('提醒规则：只计算未来目标，deadline 与 task_start 均可解�
   assert.equal(
     plannedRemindersForSchedule(record, settings, '2027-02-10T16:00:00.000Z').length,
     0,
+  )
+
+  // 同一作业放入另一周计划：deadline 去重键不包含 schedule id；新的时间块
+  // 则因为 start/item id 不同而仍是独立的 task_start 提醒。
+  const otherWeek = structuredClone(record)
+  otherWeek.id = '33333333-3333-4333-8333-333333333333'
+  otherWeek.current.items[0].id = 'i2'
+  otherWeek.current.items[0].start = '2027-02-16T01:00:00.000Z'
+  const plannedOther = plannedRemindersForSchedule(
+    otherWeek,
+    settings,
+    '2027-02-08T00:00:00.000Z',
+  )
+  assert.equal(
+    planned.find(item => item.kind === 'deadline').dedupeKey,
+    plannedOther.find(item => item.kind === 'deadline').dedupeKey,
+  )
+  assert.notEqual(
+    planned.find(item => item.kind === 'task_start').dedupeKey,
+    plannedOther.find(item => item.kind === 'task_start').dedupeKey,
   )
 })

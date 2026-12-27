@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { openDatabase } from '../api/database.js'
-import { OutboxRelay } from '../api/outbox/relay.js'
+import { DATABASE_BACKOFF_TYPE, OutboxRelay } from '../api/outbox/relay.js'
 import { DeliveryService } from '../api/reminders/delivery.js'
 import { ReminderService } from '../api/reminders/service.js'
 import { PgScheduleRepository } from '../api/schedules/repository.js'
 import { ScheduleService } from '../api/schedules/service.js'
-import { createEventHandler } from './processor.js'
+import { createEventHandler, createRetryBackoff } from './processor.js'
 
 const ACCEPT_NOW = '2027-02-08T00:05:00.000Z'
 const SCAN_NOW = new Date('2027-02-08T00:05:00.000Z')
@@ -268,7 +268,7 @@ test('事件处理器：可重试失败会抛出交给 BullMQ 重试，下一次
     database,
     notifiers,
     maxAttempts: 2,
-    retryBaseMs: 1000,
+    retryBaseMs: 60_000,
   })
   const handler = createEventHandler({
     reminderService,
@@ -276,9 +276,22 @@ test('事件处理器：可重试失败会抛出交给 BullMQ 重试，下一次
     now: () => new Date('2027-02-08T00:50:00.000Z'),
   })
 
+  let retryError
   await assert.rejects(
     () => handler(job),
-    error => error.name === 'ReminderRetryableError' && error.retryAt === '2027-02-08T00:50:01.000Z',
+    error => {
+      retryError = error
+      return (
+        error.name === 'ReminderRetryableError' &&
+        error.retryAt === '2027-02-08T00:51:00.000Z' &&
+        error.retryAfterMs === 60_000
+      )
+    },
+  )
+  assert.equal(
+    createRetryBackoff()(1, DATABASE_BACKOFF_TYPE, retryError),
+    60_000,
+    'BullMQ 应采用数据库 next_attempt_at 对应的 60 秒，而不是内置的约 1 秒退避',
   )
   const pending = (await reminderService.list(owner)).find(reminder => reminder.id === job.data.reminderId)
   assert.equal(pending.status, 'PENDING')
@@ -289,4 +302,32 @@ test('事件处理器：可重试失败会抛出交给 BullMQ 重试，下一次
   assert.equal(result.status, 'delivered')
   assert.equal(calls.length, 2)
   assert.equal((await reminderService.list(owner)).find(reminder => reminder.id === job.data.reminderId).status, 'DELIVERED')
+})
+
+test('免打扰顺延返回给 BullMQ 的 retryAfterMs 精确等于数据库 next_attempt_at 的间隔', async () => {
+  const reminderId = randomUUID()
+  const handler = createEventHandler({
+    reminderService: { materializeSchedule: async () => ({ created: 0 }) },
+    deliveryService: {
+      deliver: async () => ({
+        status: 'deferred',
+        reminderId,
+        retryAt: '2027-02-12T00:00:00.000Z',
+        reason: 'quiet_hours',
+      }),
+    },
+    now: () => new Date('2027-02-11T15:00:00.000Z'),
+  })
+  let deferredError
+  await assert.rejects(
+    () => handler({ name: 'reminder.created', data: { reminderId } }),
+    error => {
+      deferredError = error
+      return error.name === 'ReminderRetryableError' && error.retryAfterMs === 32_400_000
+    },
+  )
+  assert.equal(
+    createRetryBackoff()(1, DATABASE_BACKOFF_TYPE, deferredError),
+    32_400_000,
+  )
 })

@@ -143,6 +143,24 @@ export function isInQuietHours(ms, quietHours) {
   return current >= start || current < end
 }
 
+/** 若传入时刻正落在免打扰窗口，返回该窗口结束时刻；否则原样返回。 */
+export function deferForQuietHours(value, quietHours) {
+  const date = value instanceof Date ? value : new Date(value)
+  const timeMs = date.getTime()
+  if (!Number.isFinite(timeMs)) throw new ReminderSettingsError('免打扰判断时间无效')
+  if (!quietHours || !isInQuietHours(timeMs, quietHours)) return new Date(timeMs)
+
+  let cursor = timeMs
+  const end = minuteOfDay(quietHours.end)
+  for (let i = 0; i < 8 && isInQuietHours(cursor, quietHours); i += 1) {
+    const current = localMinuteOfDay(cursor, quietHours.timeZone)
+    let delta = (end - current + 1440) % 1440
+    if (delta === 0) delta = 1440
+    cursor += delta * MINUTE_MS
+  }
+  return new Date(cursor)
+}
+
 /**
  * 先算“目标时刻 - 提前量”，若落在免打扰时段，则顺延到该时段结束。
  * 顺延只依赖触发时刻与规则，因此重复扫描会得到相同的稳定触发时间。
@@ -153,17 +171,7 @@ export function computeReminderTrigger(referenceAt, leadMinutes, quietHours) {
   if (!Number.isInteger(leadMinutes) || leadMinutes < 0) {
     throw new ReminderSettingsError('提醒提前量必须是非负整数')
   }
-  let triggerMs = referenceMs - leadMinutes * MINUTE_MS
-  if (!quietHours) return new Date(triggerMs)
-
-  const end = minuteOfDay(quietHours.end)
-  for (let i = 0; i < 8 && isInQuietHours(triggerMs, quietHours); i += 1) {
-    const current = localMinuteOfDay(triggerMs, quietHours.timeZone)
-    let delta = (end - current + 1440) % 1440
-    if (delta === 0) delta = 1440
-    triggerMs += delta * MINUTE_MS
-  }
-  return new Date(triggerMs)
+  return deferForQuietHours(new Date(referenceMs - leadMinutes * MINUTE_MS), quietHours)
 }
 
 function iso(value) {
@@ -203,11 +211,12 @@ export function plannedRemindersForSchedule(record, settings, now = new Date()) 
         leadMinutes,
         channel: primary,
         channels,
+        // 截止提醒是“这一份作业的截止时间”的业务提醒，不随排期周重新生成。
+        // 同一用户把同一份作业放进多个 ACTIVE 周计划时仍只保留一条。
         dedupeKey: [
           'reminder',
-          record.id,
-          record.version,
           'deadline',
+          record.owner,
           assignment.id,
           iso(referenceMs),
           leadMinutes,
@@ -241,11 +250,11 @@ export function plannedRemindersForSchedule(record, settings, now = new Date()) 
         leadMinutes: settings.startLeadMinutes,
         channel: primary,
         channels,
+        // 任务开始提醒按实际时间块去重；不同周的不同时间块各有自己的提醒。
         dedupeKey: [
           'reminder',
-          record.id,
-          record.version,
           'task_start',
+          record.owner,
           item.id,
           item.taskId,
           iso(referenceMs),

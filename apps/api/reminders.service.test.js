@@ -7,6 +7,7 @@ import { ScheduleService } from './schedules/service.js'
 import {
   ChannelError,
   DeliveryService,
+  createHttpNotifiers,
 } from './reminders/delivery.js'
 import { ReminderError, ReminderService } from './reminders/service.js'
 
@@ -308,4 +309,168 @@ test('未配置 Web Push / 邮件时立即降级到应用内，已是 FALLBACK_D
   assert.equal(result.deliveredChannel, 'in_app')
   assert.equal(result.reminder.status, 'FALLBACK_DELIVERED')
   assert.deepEqual(calls.map(call => call.channel), ['webpush', 'email', 'in_app'])
+})
+
+test('提醒去重：同一份作业进入两个不同周生效计划，相同截止提醒只生成和投递一次', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const scheduleService = new ScheduleService({
+    repository: new PgScheduleRepository(database),
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+  })
+  const owner = randomUUID()
+  const base = makeInput()
+  const assignment = { ...base.assignments[0], dueAt: '2027-02-20T23:59' }
+  const assignments = [assignment]
+  const inputFor = (week, start, end) => ({
+    ...base,
+    week,
+    assignments,
+    tasks: [{ ...base.tasks[0], id: 't-shared', assignmentId: 'a1' }],
+    availability: [
+      {
+        id: `slot-${week}`,
+        start,
+        end,
+        confidence: 'confirmed',
+        source: 'self',
+        kind: 'block',
+      },
+    ],
+  })
+  const first = await scheduleService.generate(
+    owner,
+    inputFor('2027-02-08', '2027-02-09T09:00', '2027-02-09T11:00'),
+    { assignments },
+  )
+  const second = await scheduleService.generate(
+    owner,
+    inputFor('2027-02-15', '2027-02-16T09:00', '2027-02-16T11:00'),
+    { assignments },
+  )
+  await scheduleService.accept(owner, first.id, { version: 1, now: ACCEPT_NOW })
+  await scheduleService.accept(owner, second.id, { version: 1, now: ACCEPT_NOW })
+  const reminderService = new ReminderService({ database })
+  await reminderService.scan({ now: new Date('2027-02-08T00:05:00.000Z') })
+  await reminderService.scan({ now: new Date('2027-02-08T00:05:00.000Z') })
+
+  const reminders = await reminderService.list(owner)
+  const deadlines = reminders.filter(reminder => reminder.kind === 'deadline')
+  const taskStarts = reminders.filter(reminder => reminder.kind === 'task_start')
+  assert.equal(deadlines.length, 2, '两条提前量规则各一条，不因跨周排期复制')
+  assert.deepEqual(deadlines.map(reminder => reminder.leadMinutes).sort((a, b) => b - a), [1440, 60])
+  for (const leadMinutes of [1440, 60]) {
+    const matching = deadlines.filter(reminder => reminder.leadMinutes === leadMinutes)
+    assert.equal(matching.length, 1)
+    assert.equal(matching[0].assignmentId, 'a1')
+  }
+  assert.equal(taskStarts.length, 2, '不同周的两个实际时间块各自提醒')
+  assert.equal(new Set(taskStarts.map(reminder => reminder.scheduleId)).size, 2)
+  assert.equal((await reminderService.materializeSchedule(second.id, new Date('2027-02-08T00:05:00.000Z'))).created, 0)
+
+  const { notifiers, calls } = createNotifiers()
+  const delivery = new DeliveryService({ database, notifiers })
+  for (const reminder of deadlines) {
+    const result = await delivery.deliver(reminder.id, { now: reminder.triggerAt })
+    assert.equal(result.status, 'delivered')
+  }
+  assert.equal(calls.length, 2, '两条截止规则各成功投递一次')
+  assert.equal(new Set(calls.map(call => call.reminderId)).size, 2)
+})
+
+test('免打扰在真正投递时生效：21:30 的提醒延迟到 23:00 执行仍顺延至次日 08:00', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const scheduleService = new ScheduleService({
+    repository: new PgScheduleRepository(database),
+    now: () => new Date('2027-02-11T13:00:00.000Z'),
+  })
+  const owner = randomUUID()
+  const input = makeInput()
+  input.now = '2027-02-11T21:00'
+  input.assignments[0].dueAt = '2027-02-11T21:30'
+  input.tasks[0] = { ...input.tasks[0], estimateMin: 5 }
+  input.availability = [
+    {
+      id: 'late-evening',
+      start: '2027-02-11T21:10',
+      end: '2027-02-11T21:25',
+      confidence: 'confirmed',
+      source: 'self',
+      kind: 'block',
+    },
+  ]
+  const draft = await scheduleService.generate(owner, input, {
+    assignments: input.assignments,
+  })
+  await scheduleService.accept(owner, draft.id, { version: 1, now: '2027-02-11T13:00:00.000Z' })
+  const reminderService = new ReminderService({
+    database,
+    now: () => new Date('2027-02-11T13:00:00.000Z'),
+  })
+  await reminderService.updateSettings(owner, {
+    leadMinutes: [0],
+    startLeadMinutes: null,
+    quietHours: { start: '22:00', end: '08:00', timeZone: 'Asia/Shanghai' },
+    channels: ['webpush'],
+  })
+  const reminders = await reminderService.list(owner)
+  assert.equal(reminders.length, 1)
+  assert.equal(reminders[0].triggerAt, '2027-02-11T13:30:00.000Z')
+  assert.equal(reminders[0].status, 'PENDING')
+
+  const { notifiers, calls } = createNotifiers()
+  const delivery = new DeliveryService({ database, notifiers })
+  const deferred = await delivery.deliver(reminders[0].id, { now: '2027-02-11T15:00:00.000Z' })
+  assert.equal(deferred.status, 'deferred')
+  assert.equal(deferred.reason, 'quiet_hours')
+  assert.equal(deferred.retryAt, '2027-02-12T00:00:00.000Z')
+  assert.equal(deferred.reminder.status, 'PENDING')
+  assert.equal(deferred.reminder.nextAttemptAt, deferred.retryAt)
+  assert.equal(deferred.reminder.attempts, 0)
+  assert.equal(calls.length, 0)
+
+  const delivered = await delivery.deliver(reminders[0].id, { now: deferred.retryAt })
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(delivered.deliveredChannel, 'webpush')
+  assert.equal(calls.length, 1)
+})
+
+test('通知网关脱敏：只发送白名单展示字段，不包含 owner 或排期内部标识', async t => {
+  const { database, owner, reminders } = await activateAndScan(t)
+  const target = reminders[0]
+  const requests = []
+  const fetchImpl = async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body), headers: init.headers })
+    return Response.json({ id: 'gateway-message-1' })
+  }
+  const notifiers = createHttpNotifiers({
+    env: { REMINDER_WEBPUSH_URL: 'https://notify.invalid/webpush' },
+    fetchImpl,
+  })
+  const delivery = new DeliveryService({ database, notifiers })
+  const result = await delivery.deliver(target.id, { now: target.triggerAt })
+  assert.equal(result.status, 'delivered')
+  assert.equal(requests.length, 1)
+  const body = requests[0].body
+  assert.equal(body.reminder.owner, undefined)
+  assert.equal(body.owner, undefined)
+  assert.equal(body.reminder.scheduleId, undefined)
+  assert.equal(JSON.stringify(body).includes(owner), false)
+  assert.deepEqual(
+    Object.keys(body.reminder).sort(),
+    [
+      'assignmentId',
+      'course',
+      'id',
+      'itemId',
+      'kind',
+      'leadMinutes',
+      'referenceAt',
+      'taskId',
+      'title',
+      'triggerAt',
+    ],
+  )
+  assert.equal(requests[0].headers['idempotency-key'], `${target.id}:webpush`)
 })
