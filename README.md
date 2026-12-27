@@ -88,12 +88,16 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 - 每个作业截止前 `1440`、`60` 分钟各一条（`deadline`）；
 - 每个已排时间块开始前 `10` 分钟一条（`task_start`）；
 - 通道顺序 `webpush → email → in_app`；`in_app` 永远保留在最后作为降级；
-- 默认不启用免打扰。设置后，`quietHours` 格式为 `{start:"22:00", end:"08:00", timeZone:"Asia/Shanghai"}`，原定触发时刻落入窗口会顺延；**真正领取/补发时若当前正处在此窗口，也会再次顺延到窗口结束**。
+- 默认不启用免打扰。设置后，`quietHours` 格式为 `{start:"22:00", end:"08:00", timeZone:"Asia/Shanghai"}`，原定触发时刻落入窗口会顺延；**真正领取/补发时若当前正处在此窗口，也会再次顺延到窗口结束**。结束时刻按 IANA 时区的真实本地时间计算，已覆盖夏令时春季前拨/秋季回拨，不会把墙上时钟分钟差直接当作 UTC 毫秒。
 
 - 截止提醒（`deadline`）按 `owner + assignmentId + 截止时间 + leadMinutes + 主通道` 去重，不包含排期 ID。同一份作业进入两个不同周的 ACTIVE 计划时，相同截止时间的同一提前量仍只有一条提醒。
 - 任务开始提醒（`task_start`）按 `owner + 时间块（itemId/taskId/开始时间）+ leadMinutes + 主通道` 去重；不同周的不同时间块各自提醒。
 
-重复扫描、接受事件重投或 Worker 重启都不会重复生成业务提醒。规则修改会删除尚未到期的旧规则 PENDING 提醒并按新规则重新生成，已投递、失败和历史记录保留。
+重复扫描、接受事件重投或 Worker 重启都不会重复生成业务提醒。
+
+规则修改（`PUT /api/reminder-settings`）会在同一事务回收该 owner 的**全部 PENDING 提醒**——不只是 `trigger_at > now` 的未来提醒，也包括 `trigger_at` 已过但被免打扰或失败重试推迟到 `next_attempt_at` 的延期行——同时删除对应的旧 Outbox 事件，然后立即按新规则重新扫描。旧 Redis 延迟 job 即使还在队列里，也会因为数据库中已没有该 PENDING 提醒而在执行时幂等 no-op，不会再发一次；重建的新提醒使用新的 UUID/Outbox/jobId。已投递、失败、静音和历史日志保留。
+
+启动升级迁移：`openDatabase()` 在建表后、处理任何请求前运行 `schema_migrations` 内的幂等迁移（迁移名 `2026-12-27-reminder-canonical-dedupe`）。它把旧版带 `scheduleId/scheduleVersion` 的 `dedupe_key` 规范化为当前业务键：旧 `DELIVERED` 行不会重新生成 PENDING，旧 PENDING 行保留原 reminder id 和 Outbox 继续投递；如果旧版本已产生重复行，则优先保留已投递行，其余 PENDING 置 `MUTED` 并删除其 Outbox，重复的终态历史行用 `superseded:<id>` 键保留。迁移与迁移记录同事务提交，重复启动不重复执行。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -142,7 +146,7 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 43 项通过、2 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+默认 `npm test` 使用内存 PGlite，共 51 项通过、2 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
 PowerShell：
 
@@ -167,6 +171,9 @@ TEST_DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/schedule
 - 实际投递时处于免打扰（如原定 21:30、23:00 才补发）会顺延到次日 08:00；
 - 配置 `REMINDER_RETRY_BASE_MS=60000` 时，BullMQ 中任务保持 delayed 60 秒而不是约 1 秒；
 - 外部通知请求只含白名单展示字段，不包含 `owner` 或排期内部 ID；
+- 旧格式 `dedupe_key` 升级迁移：旧 DELIVERED 不重发、旧 PENDING 不重复生成，旧重复数据清理正确且迁移可重复启动；
+- 修改规则时，已被免打扰延期的旧 PENDING 及其 Outbox 被回收并按有效待投时间重建，旧延迟 job 最终 no-op；
+- 纽约 2027-03-14 春季前拨与 2027-11-07 秋季回拨的免打扰结束时刻按 IANA 时区计算正确；
 - 可重试失败先重试再降级；全通道失败保持 `FAILED`；Redis 数据丢失后从数据库恢复；
 - 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调。
 

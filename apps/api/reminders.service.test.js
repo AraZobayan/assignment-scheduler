@@ -474,3 +474,126 @@ test('通知网关脱敏：只发送白名单展示字段，不包含 owner 或�
   )
   assert.equal(requests[0].headers['idempotency-key'], `${target.id}:webpush`)
 })
+
+async function setupDeferredDeadline(t) {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  let clockMs = Date.parse('2027-02-11T13:00:00.000Z')
+  const owner = randomUUID()
+  const scheduleService = new ScheduleService({
+    repository: new PgScheduleRepository(database),
+    now: () => new Date(clockMs),
+  })
+  const input = makeInput()
+  input.now = '2027-02-11T21:00'
+  input.assignments[0].dueAt = '2027-02-11T23:55'
+  input.tasks[0] = { ...input.tasks[0], estimateMin: 5 }
+  input.availability = [
+    {
+      id: 'before-deadline',
+      start: '2027-02-11T21:10',
+      end: '2027-02-11T21:25',
+      confidence: 'confirmed',
+      source: 'self',
+      kind: 'block',
+    },
+  ]
+  const draft = await scheduleService.generate(owner, input, {
+    assignments: input.assignments,
+  })
+  await scheduleService.accept(owner, draft.id, { version: 1 })
+  const reminderService = new ReminderService({
+    database,
+    now: () => new Date(clockMs),
+  })
+  await reminderService.updateSettings(owner, {
+    leadMinutes: [145],
+    startLeadMinutes: null,
+    quietHours: { start: '22:00', end: '08:00', timeZone: 'Asia/Shanghai' },
+    channels: ['webpush'],
+  })
+  const before = await reminderService.list(owner)
+  assert.equal(before.length, 1)
+  assert.equal(before[0].triggerAt, '2027-02-11T13:30:00.000Z')
+  const { notifiers, calls } = createNotifiers()
+  const delivery = new DeliveryService({ database, notifiers })
+  const deferred = await delivery.deliver(before[0].id, {
+    now: '2027-02-11T15:00:00.000Z',
+  })
+  assert.equal(deferred.status, 'deferred')
+  assert.equal(deferred.retryAt, '2027-02-12T00:00:00.000Z')
+  assert.equal(calls.length, 0)
+  return {
+    database,
+    owner,
+    reminderService,
+    delivery,
+    calls,
+    before: before[0],
+    setNow: value => {
+      clockMs = Date.parse(value)
+    },
+  }
+}
+
+test('延期提醒重建：关闭免打扰后旧 08:00 等待被删除，新提醒立即到期并可投递', async t => {
+  const context = await setupDeferredDeadline(t)
+  context.setNow('2027-02-11T15:10:00.000Z')
+  const updated = await context.reminderService.updateSettings(context.owner, {
+    quietHours: null,
+  })
+  assert.equal(updated.quietHours, null)
+  const reminders = await context.reminderService.list(context.owner)
+  assert.equal(reminders.length, 1)
+  assert.notEqual(reminders[0].id, context.before.id)
+  assert.equal(reminders[0].triggerAt, '2027-02-11T13:30:00.000Z')
+  assert.equal(
+    reminders[0].nextAttemptAt,
+    '2027-02-11T13:30:00.000Z',
+    '重建后的有效待投时间是原定触发时刻，不再保留旧规则的次日 08:00',
+  )
+  assert.equal(reminders[0].status, 'PENDING')
+  const { rows: oldOutbox } = await context.database.query(
+    `SELECT COUNT(*)::int AS count FROM outbox
+     WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
+    [context.before.id],
+  )
+  assert.equal(oldOutbox[0].count, 0)
+
+  const delivered = await context.delivery.deliver(reminders[0].id, {
+    now: '2027-02-11T15:10:00.000Z',
+  })
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(context.calls.length, 1)
+})
+
+test('延期提醒重建：修改提前量和通道后旧延期行及其 Outbox 被回收，只保留一条新规则提醒', async t => {
+  const context = await setupDeferredDeadline(t)
+  context.setNow('2027-02-11T15:10:00.000Z')
+  await context.reminderService.updateSettings(context.owner, {
+    quietHours: null,
+    leadMinutes: [10],
+    channels: ['email'],
+  })
+  const reminders = await context.reminderService.list(context.owner)
+  assert.equal(reminders.length, 1)
+  assert.notEqual(reminders[0].id, context.before.id)
+  assert.equal(reminders[0].leadMinutes, 10)
+  assert.deepEqual(reminders[0].channels, ['email', 'in_app'])
+  assert.equal(reminders[0].triggerAt, '2027-02-11T15:45:00.000Z')
+  assert.equal(reminders[0].nextAttemptAt, reminders[0].triggerAt)
+
+  const { rows: oldOutbox } = await context.database.query(
+    `SELECT COUNT(*)::int AS count FROM outbox
+     WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
+    [context.before.id],
+  )
+  assert.equal(oldOutbox[0].count, 0)
+  const delivered = await context.delivery.deliver(reminders[0].id, {
+    now: reminders[0].triggerAt,
+  })
+  assert.equal(delivered.status, 'delivered')
+  assert.equal(delivered.deliveredChannel, 'email')
+  assert.equal(context.calls.length, 1)
+  assert.equal(context.calls[0].channel, 'email')
+})

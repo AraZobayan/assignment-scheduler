@@ -143,8 +143,8 @@ Outbox 增加 `event_key` 唯一索引（`schedule.accepted:<scheduleId>:<versio
 
 ### 测试与构建
 
-- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项回归测试（当前设置 `TEST_DATABASE_URL` 后启用全部 PostgreSQL 测试）。
-- `npm test`：43 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 45 项全部通过。
+- 首轮新增 18 项提醒/恢复/并发测试与 2 项 PostgreSQL 可选集成测试；第二轮再补 5 项；第三轮补 8 项升级/延期/时区回归测试。
+- `npm test`：51 项通过，PostgreSQL 可选 2 项跳过；设置 `TEST_DATABASE_URL` 后 53 项全部通过。
 - `npm run build`：`tsc --noEmit` 与 Vite 生产构建通过。
 - 已用 `docker compose up -d --wait` 启动真实 PostgreSQL 16 / Redis 7，运行 API + Worker 端到端：接受排期后 Worker 经 BullMQ 处理，未配置外部通道时两条即时提醒落为 `FALLBACK_DELIVERED` / `in_app`，一条未来提醒保持 `PENDING`。
 
@@ -199,3 +199,41 @@ git push origin fix/pr-2-review:feat/schedules-persistence
 因此 BullMQ 的延迟与数据库 `next_attempt_at` 使用同一时刻。已用真实 Redis/BullMQ 验证：首轮抛 `retryAfterMs=60000` 后，1.6 秒时 job 仍为 `delayed`、尝试次数仍为 1、delay 精确为 60000ms；单元测试同时覆盖配置 60 秒和免打扰 9 小时（32400000ms）。
 
 还用真实 API + Worker 跑了第二轮端到端场景：配置 `REMINDER_RETRY_BASE_MS=60000` 并让模拟 Webhook 对首轮请求返回 HTTP 503。两条即时提醒在首轮失败后 3.5 秒仍为 `PENDING`、`attempts=1`、`next_attempt_at - updated_at=60000ms`，Webhook 调用次数没有增加；抓到的请求只含 10 个展示字段，没有 `owner` 或 `scheduleId`。验证结束后已清理 Docker 测试容器和卷。
+
+## 八、第三轮审查反馈修复
+
+### 1. 旧 `dedupe_key` 与旧 Outbox 的升级迁移
+
+第二轮的跨周去重改了键格式，但已存在的旧行仍保留带 `scheduleId/scheduleVersion` 的旧键。新扫描只会对新键 `ON CONFLICT`，导致同一业务提醒出现“旧 DELIVERED/旧 PENDING + 新 PENDING”，并可能重发。
+
+现在新增 `apps/api/reminders/migrations.js`，`openDatabase()` 在执行完幂等 schema 脚本后、返回数据库适配器前运行 `runReminderMigrations(adapter)`：
+
+- `schema_migrations` 表保存迁移名；`INSERT ... ON CONFLICT DO NOTHING RETURNING` 原子认领迁移，整个迁移与认领记录在同一事务提交，重复启动不会重复执行；
+- 迁移读取所有 reminders，用 `canonicalReminderDedupeKey(row)` 从数据库字段重建当前业务键，既覆盖旧 deadline 键，也覆盖旧 task_start 键；
+- **保留原 reminder.id**，因此旧 Outbox 的 `aggregate_id`、`event_key=reminder.created:<id>` 与已有 BullMQ jobId 都不变；旧 PENDING 行继续关联原来的 Outbox，不会丢事件；
+- 若旧数据已经产生同一业务键的多条记录：优先保留 `DELIVERED/FALLBACK_DELIVERED`，其次保留当前规范格式的 PENDING；其余 PENDING 改为 `MUTED`，清空 `next_attempt_at/lease_until`，删除其全部 `reminder.created` Outbox（已入队的旧 job 将来执行也只会看到 MUTED/no-op）。终态重复行保留作审计，若与 canonical 键冲突则改为稳定的 `superseded:<id>` 键；
+- 迁移失败会回滚规范化和迁移记录，启动失败不会让应用带着半迁移状态运行。
+
+`apps/api/reminders.migration.test.js` 覆盖：真实关闭并重新打开数据库（升级启动路径）的旧 DELIVERED；旧 PENDING 原 id/原 Outbox 保留且仅投递一次；旧-旧重复；旧 DELIVERED 与中间版本的新格式 PENDING 碰撞；重复启动迁移 applied=false。
+
+### 2. 设置更新时回收延期中的 PENDING 并重建
+
+原 `updateSettings()` 只删除 `status='PENDING' AND trigger_at > now` 的行。免打扰把 reminder 从原定 21:30 延到次日 08:00 后，`trigger_at` 已是过去时间，但 `next_attempt_at` 仍在未来，于是：
+
+- 23:10 关闭免打扰后旧提醒还等到 08:00，恢复扫描的 `candidates` 为 0；
+- 若同时修改提前量/通道，旧延期行与新规则生成的提醒并存，存在重复投递风险。
+
+现在设置变更事务中删除该 owner 的**所有 PENDING 提醒**和对应 `reminder.created` Outbox，不再用 `trigger_at > now` 过滤；提交后 `scan({now, owner})` 按新规则重建。重建时 `plannedRemindersForSchedule` 基于新的提前量、通道和免打扰规则重新计算 `trigger_at` 与 `next_attempt_at`：若关闭免打扰，旧延期提醒会以原定/新提前量时刻立即到期（早于当前时间也可进入恢复扫描），而不是继续等旧 08:00。
+
+旧 BullMQ 延迟 job 没有被删除（API 不直接操作 Redis），但因为旧 reminder 行及其 Outbox 已删除，job 到点执行时 `DeliveryService.deliver` 返回 `not_found`，`createEventHandler` 只记录 warn 并完成，**不会再调用通道**。新提醒使用新 UUID/Outbox/jobId，因此不受旧 job 阻塞。`apps/worker/reminders.test.js` 的升级用例验证了：旧 job 先因免打扰延期、设置更新后恢复扫描 requeue 1 个新任务并成功投递，再执行旧延迟 job 只返回 `not_found`，通知次数仍为 1；`apps/api/reminders.service.test.js` 同时验证关闭免打扰和修改提前量+通道两种情况旧行/旧 Outbox 均被回收。
+
+### 3. DST 春季前拨/秋季回拨的免打扰结束时刻
+
+原 `deferForQuietHours()` 把“本地时钟分钟差 × 60000”直接加到 UTC 时间戳。纽约 2027-03-14 春季前拨日，22:00 EST 进入 22:00–08:00 免打扰，旧算法加到 13:00Z（09:00 EDT），晚了一小时；正确结束时刻是 12:00Z（08:00 EDT）。
+
+现在 `reminders/rule.js` 先按墙上时钟得到候选结束点，再用真实 UTC 分钟校验：若候选仍处于免打扰（秋季回拨少走一小时）就向后找到第一个离开窗口的时刻；若候选已经离开窗口（春季前拨多走一小时）就向前回退到窗口结束边界。`localMinuteOfDay` 也缓存 `Intl.DateTimeFormat`。回归测试验证：
+
+- `America/New_York` 2027-03-14 03:00Z（22:00 EST）→ `2027-03-14T12:00:00.000Z`（08:00 EDT）；
+- 2027-11-07 02:00Z（22:00 EDT）→ `2027-11-07T13:00:00.000Z`（08:00 EST）。
+
+此外在真实 PostgreSQL 16 上手工执行了旧 DELIVERED 升级验证：迁移后状态仍为 `DELIVERED`、dedupe_key 规范化、reminder id 不变、旧 Outbox 仍为 1 条、随后扫描 `created=0`、再次迁移 `applied=false`；最终 Worker 在迁移后的 PostgreSQL schema 上正常启动并进入 ready。

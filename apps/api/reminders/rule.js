@@ -117,13 +117,20 @@ export function normalizeReminderSettings(patch = {}, base = DEFAULT_REMINDER_SE
   return next
 }
 
+const minuteFormatters = new Map()
+
 function localMinuteOfDay(ms, timeZone) {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(ms))
+  let formatter = minuteFormatters.get(timeZone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+    minuteFormatters.set(timeZone, formatter)
+  }
+  const parts = formatter.formatToParts(new Date(ms))
   const hour = Number(parts.find(part => part.type === 'hour').value) % 24
   const minute = Number(parts.find(part => part.type === 'minute').value)
   return hour * 60 + minute
@@ -156,7 +163,30 @@ export function deferForQuietHours(value, quietHours) {
     const current = localMinuteOfDay(cursor, quietHours.timeZone)
     let delta = (end - current + 1440) % 1440
     if (delta === 0) delta = 1440
-    cursor += delta * MINUTE_MS
+    // 先按“墙上时钟”跳到候选的结束分钟。夏令时切换日会多跳或少跳一小时，
+    // 不能用本地分钟差直接当成 UTC 毫秒；在候选点附近按真实分钟校正到第一个
+    // 不再处于免打扰的瞬间。
+    let candidate = cursor + delta * MINUTE_MS
+    if (isInQuietHours(candidate, quietHours)) {
+      // 秋季回拨：按墙上分钟数走少了，向后找到第一个离开窗口的分钟。
+      let guard = 0
+      while (isInQuietHours(candidate, quietHours) && guard < 2880) {
+        candidate += MINUTE_MS
+        guard += 1
+      }
+    } else {
+      // 春季前拨：按墙上分钟数走多了，回退到窗口结束边界。
+      let guard = 0
+      while (
+        candidate - MINUTE_MS > cursor &&
+        !isInQuietHours(candidate - MINUTE_MS, quietHours) &&
+        guard < 2880
+      ) {
+        candidate -= MINUTE_MS
+        guard += 1
+      }
+    }
+    cursor = candidate
   }
   return new Date(cursor)
 }
@@ -176,6 +206,60 @@ export function computeReminderTrigger(referenceAt, leadMinutes, quietHours) {
 
 function iso(value) {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString()
+}
+
+export function deadlineDedupeKey({
+  owner,
+  assignmentId,
+  referenceAt,
+  leadMinutes,
+  channel,
+}) {
+  return ['reminder', 'deadline', owner, assignmentId, iso(referenceAt), leadMinutes, channel].join('|')
+}
+
+export function taskStartDedupeKey({
+  owner,
+  itemId,
+  taskId,
+  referenceAt,
+  leadMinutes,
+  channel,
+}) {
+  return [
+    'reminder',
+    'task_start',
+    owner,
+    itemId,
+    taskId,
+    iso(referenceAt),
+    leadMinutes,
+    channel,
+  ].join('|')
+}
+
+/** 从数据库 reminders 行推导当前版本的业务去重键，供升级迁移使用。 */
+export function canonicalReminderDedupeKey(row) {
+  if (row.kind === 'deadline') {
+    return deadlineDedupeKey({
+      owner: row.owner_id,
+      assignmentId: row.assignment_id,
+      referenceAt: row.reference_at,
+      leadMinutes: row.lead_minutes,
+      channel: row.channel,
+    })
+  }
+  if (row.kind === 'task_start') {
+    return taskStartDedupeKey({
+      owner: row.owner_id,
+      itemId: row.item_id,
+      taskId: row.task_id,
+      referenceAt: row.reference_at,
+      leadMinutes: row.lead_minutes,
+      channel: row.channel,
+    })
+  }
+  return null
 }
 
 /**
@@ -213,15 +297,13 @@ export function plannedRemindersForSchedule(record, settings, now = new Date()) 
         channels,
         // 截止提醒是“这一份作业的截止时间”的业务提醒，不随排期周重新生成。
         // 同一用户把同一份作业放进多个 ACTIVE 周计划时仍只保留一条。
-        dedupeKey: [
-          'reminder',
-          'deadline',
-          record.owner,
-          assignment.id,
-          iso(referenceMs),
+        dedupeKey: deadlineDedupeKey({
+          owner: record.owner,
+          assignmentId: assignment.id,
+          referenceAt: referenceMs,
           leadMinutes,
-          primary,
-        ].join('|'),
+          channel: primary,
+        }),
       })
     }
   }
@@ -251,16 +333,14 @@ export function plannedRemindersForSchedule(record, settings, now = new Date()) 
         channel: primary,
         channels,
         // 任务开始提醒按实际时间块去重；不同周的不同时间块各有自己的提醒。
-        dedupeKey: [
-          'reminder',
-          'task_start',
-          record.owner,
-          item.id,
-          item.taskId,
-          iso(referenceMs),
-          settings.startLeadMinutes,
-          primary,
-        ].join('|'),
+        dedupeKey: taskStartDedupeKey({
+          owner: record.owner,
+          itemId: item.id,
+          taskId: item.taskId,
+          referenceAt: referenceMs,
+          leadMinutes: settings.startLeadMinutes,
+          channel: primary,
+        }),
       })
     }
   }

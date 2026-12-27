@@ -5,6 +5,7 @@ import { IMPORT_SCHEMA } from './imports/store.js'
 import { SCHEDULE_SCHEMA } from './schedules/repository.js'
 import { OUTBOX_SCHEMA } from './outbox/schema.js'
 import { REMINDER_SCHEMA } from './reminders/schema.js'
+import { runReminderMigrations } from './reminders/migrations.js'
 
 const schema = [IMPORT_SCHEMA, SCHEDULE_SCHEMA, OUTBOX_SCHEMA, REMINDER_SCHEMA].join('\n')
 
@@ -40,7 +41,7 @@ export async function openDatabase({ databaseUrl, directory } = {}) {
     throw error
   }
 
-  return {
+  const adapter = {
     raw,
     dialect,
     databaseUrl,
@@ -71,4 +72,12 @@ export async function openDatabase({ databaseUrl, directory } = {}) {
     },
     close: closeRaw,
   }
+  try {
+    // 数据库结构就绪后、任何请求/Worker 开始处理前完成幂等数据升级。
+    await runReminderMigrations(adapter)
+  } catch (error) {
+    await closeRaw()
+    throw error
+  }
+  return adapter
 }

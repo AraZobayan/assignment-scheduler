@@ -137,21 +137,22 @@ export class ReminderService {
           return { ...current, changed: false }
         }
 
-        // 规则改变后旧规则尚未投递的未来提醒失效；保留已投递、已失败和历史记录。
-        // 已进入 BullMQ 的旧任务会在 Worker 查不到/看到 MUTED 后幂等跳过。
+        // 规则改变后，所有尚未进入终态的提醒都应按新规则重建：不仅包括
+        // trigger_at > now 的未来提醒，也包括已原定触发但被免打扰/失败重试
+        // 推迟到 next_attempt_at 的 PENDING 提醒。保留已投递、失败和历史记录。
+        // 已进入 BullMQ 的旧任务在查不到对应 PENDING 行后会幂等 no-op。
         await tx.query(
           `DELETE FROM outbox
            WHERE aggregate_type = 'reminder'
              AND aggregate_id IN (
                SELECT id FROM reminders
-               WHERE owner_id = $1 AND status = 'PENDING' AND trigger_at > $2
+               WHERE owner_id = $1 AND status = 'PENDING'
              )`,
-          [owner, nowIso],
+          [owner],
         )
         await tx.query(
-          `DELETE FROM reminders
-           WHERE owner_id = $1 AND status = 'PENDING' AND trigger_at > $2`,
-          [owner, nowIso],
+          `DELETE FROM reminders WHERE owner_id = $1 AND status = 'PENDING'`,
+          [owner],
         )
         const { rows } = await tx.query(
           `UPDATE reminder_settings

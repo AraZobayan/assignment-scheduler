@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   ReminderSettingsError,
+  canonicalReminderDedupeKey,
   computeReminderTrigger,
   deferForQuietHours,
   defaultReminderSettings,
@@ -88,6 +89,23 @@ test('提醒规则：实际补发时正处于免打扰也会顺延到结束', ()
   )
 })
 
+test('提醒规则：DST 春季前拨和秋季回拨都按真实时区顺延到当地结束时刻', () => {
+  const newYork = { start: '22:00', end: '08:00', timeZone: 'America/New_York' }
+  assert.equal(isInQuietHours('2027-03-14T03:00:00.000Z', newYork), true)
+  // 2027-03-14 纽约春季前拨：22:00 EST 进入免打扰，08:00 EDT = 12:00Z 结束。
+  assert.equal(
+    deferForQuietHours('2027-03-14T03:00:00.000Z', newYork).toISOString(),
+    '2027-03-14T12:00:00.000Z',
+  )
+  assert.equal(isInQuietHours('2027-03-14T12:00:00.000Z', newYork), false)
+  // 2027-11-07 秋季回拨：22:00 EDT 进入免打扰，08:00 EST = 13:00Z 结束。
+  assert.equal(
+    deferForQuietHours('2027-11-07T02:00:00.000Z', newYork).toISOString(),
+    '2027-11-07T13:00:00.000Z',
+  )
+  assert.equal(isInQuietHours('2027-11-07T13:00:00.000Z', newYork), false)
+})
+
 test('提醒规则：只计算未来目标，deadline 与 task_start 均可解释且去重键稳定', () => {
   const record = {
     id: '11111111-1111-4111-8111-111111111111',
@@ -127,6 +145,29 @@ test('提醒规则：只计算未来目标，deadline 与 task_start 均可解�
   assert.equal(planned[1].triggerAt, '2027-02-10T14:59:00.000Z')
   assert.equal(planned[0].channels[0], 'in_app')
   assert.equal(new Set(planned.map(item => item.dedupeKey)).size, 2)
+  assert.equal(
+    planned.find(item => item.kind === 'deadline').dedupeKey,
+    canonicalReminderDedupeKey({
+      kind: 'deadline',
+      owner_id: record.owner,
+      assignment_id: 'a1',
+      reference_at: new Date('2027-02-10T15:59:00.000Z'),
+      lead_minutes: 60,
+      channel: 'in_app',
+    }),
+  )
+  assert.equal(
+    planned.find(item => item.kind === 'task_start').dedupeKey,
+    canonicalReminderDedupeKey({
+      kind: 'task_start',
+      owner_id: record.owner,
+      item_id: 'i1',
+      task_id: 't1',
+      reference_at: new Date('2027-02-09T01:00:00.000Z'),
+      lead_minutes: 10,
+      channel: 'in_app',
+    }),
+  )
   assert.deepEqual(
     plannedRemindersForSchedule(record, settings, '2027-02-08T00:00:00.000Z'),
     planned,

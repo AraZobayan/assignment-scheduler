@@ -331,3 +331,94 @@ test('免打扰顺延返回给 BullMQ 的 retryAfterMs 精确等于数据库 nex
     32_400_000,
   )
 })
+
+test('设置更新会回收延期中的旧提醒：恢复扫描重建新任务，旧延迟 job 最终只 no-op', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  let nowMs = Date.parse('2027-02-11T13:00:00.000Z')
+  const owner = randomUUID()
+  const scheduleService = new ScheduleService({
+    repository: new PgScheduleRepository(database),
+    now: () => new Date(nowMs),
+  })
+  const input = makeInput()
+  input.now = '2027-02-11T21:00'
+  input.assignments[0].dueAt = '2027-02-11T23:55'
+  input.tasks[0] = { ...input.tasks[0], estimateMin: 5 }
+  input.availability = [
+    {
+      id: 'before-deadline',
+      start: '2027-02-11T21:10',
+      end: '2027-02-11T21:25',
+      confidence: 'confirmed',
+      source: 'self',
+      kind: 'block',
+    },
+  ]
+  const draft = await scheduleService.generate(owner, input, {
+    assignments: input.assignments,
+  })
+  await scheduleService.accept(owner, draft.id, { version: 1 })
+  const reminderService = new ReminderService({
+    database,
+    now: () => new Date(nowMs),
+  })
+  await reminderService.updateSettings(owner, {
+    leadMinutes: [145],
+    startLeadMinutes: null,
+    quietHours: { start: '22:00', end: '08:00', timeZone: 'Asia/Shanghai' },
+    channels: ['webpush'],
+  })
+  const [oldReminder] = await reminderService.list(owner)
+  assert.equal(oldReminder.triggerAt, '2027-02-11T13:30:00.000Z')
+
+  const queue = new FakeQueue()
+  const relay = new OutboxRelay({ database, queue })
+  await relay.dispatchPending({ now: new Date('2027-02-11T13:30:00.000Z') })
+  const oldJob = [...queue.jobs.values()].find(job => job.name === 'reminder.created')
+  assert.equal(oldJob.data.reminderId, oldReminder.id)
+  const { notifiers, calls } = createNotifiers()
+  const delivery = new DeliveryService({ database, notifiers })
+  const handler = createEventHandler({
+    reminderService,
+    deliveryService: delivery,
+    now: () => new Date(nowMs),
+  })
+
+  // 21:30 原定触发；23:00 才执行时被免打扰顺延到次日 08:00。
+  nowMs = Date.parse('2027-02-11T15:00:00.000Z')
+  await assert.rejects(
+    () => handler(oldJob),
+    error => error.name === 'ReminderRetryableError' && error.retryAfterMs === 32_400_000,
+  )
+  oldJob.state = 'delayed'
+  assert.equal((await reminderService.list(owner))[0].nextAttemptAt, '2027-02-12T00:00:00.000Z')
+
+  // 23:10 关闭免打扰：旧延期 PENDING 及其 Outbox 必须被回收并立即重建。
+  nowMs = Date.parse('2027-02-11T15:10:00.000Z')
+  await reminderService.updateSettings(owner, { quietHours: null })
+  const [rebuilt] = await reminderService.list(owner)
+  assert.notEqual(rebuilt.id, oldReminder.id)
+  assert.equal(rebuilt.nextAttemptAt, '2027-02-11T13:30:00.000Z')
+  const { rows: oldOutbox } = await database.query(
+    `SELECT COUNT(*)::int AS count FROM outbox
+     WHERE aggregate_type = 'reminder' AND aggregate_id = $1`,
+    [oldReminder.id],
+  )
+  assert.equal(oldOutbox[0].count, 0)
+
+  // 恢复扫描不能再因为旧 reminder 已被删/旧 next_attempt_at 在未来而返回 0。
+  const recovered = await relay.recoverDueDeliveries({ now: new Date(nowMs) })
+  assert.deepEqual(recovered, { candidates: 1, requeued: 1, failed: 0 })
+  const rebuiltJob = [...queue.jobs.values()].find(
+    job => job.name === 'reminder.created' && job.data.reminderId === rebuilt.id,
+  )
+  assert.ok(rebuiltJob)
+  assert.equal((await handler(rebuiltJob)).status, 'delivered')
+  assert.equal(calls.length, 1)
+
+  // Redis 里残留的旧延迟 job 仍可能执行：查不到旧 reminder，只 no-op，不重发。
+  assert.equal((await handler(oldJob)).status, 'not_found')
+  assert.equal(calls.length, 1)
+  assert.equal((await reminderService.list(owner)).length, 1)
+})

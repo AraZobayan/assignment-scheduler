@@ -1,4 +1,9 @@
 export const REMINDER_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    name text PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+  );
+
   CREATE TABLE IF NOT EXISTS reminder_settings (
     owner_id text PRIMARY KEY,
     settings jsonb NOT NULL,
