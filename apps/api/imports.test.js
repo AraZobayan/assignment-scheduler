@@ -9,6 +9,43 @@ const fields = {
   deliverable: '源代码', constraints: '',
 }
 
+test('区分发布日期、相对日期和明确截止时间，多个候选不擅自决定', async () => {
+  const parse = createParser()
+  const published = '发布时间：2030-01-07 08:00'
+  for (const input of [published, published + '，截止时间：下周五晚', '2030-01-07 08:00 发布，明晚提交',
+    '截止：2030-01-10 20:00 或 2030-01-11 20:00',
+    '截止：2030-01-10 20:00；截止：2030-01-11 20:00', '截止：2030-02-29 10:30',
+    '截止：2030-01-10 20:00 UTC', '截止：2030-01-10']) {
+    const result = await parse('text', input, false)
+    assert.equal(result.fields.deadline_at, undefined, input)
+    assert.ok(result.deadlineWarning)
+  }
+  const multiple = await parse('text', published + '，截止时间：2030-01-12 17:45', false)
+  assert.equal(multiple.fields.deadline_at.value, '2030-01-12T17:45')
+  assert.equal(multiple.fields.deadline_at.confidence, 0.75)
+  assert.ok(multiple.deadlineWarning)
+  assert.equal((await parse('text', '2030-01-12 17:45', false)).fields.deadline_at.confidence, 0.6)
+})
+
+test('模型即使引用了真实原文，也不能换掉截止时间或用发布时间作证据', async () => {
+  const body = '发布时间：2030-01-07 08:00；截止：2030-01-10 20:00'
+  let calls = 0
+  const parse = createParser({
+    url: 'https://example.invalid', model: 'test',
+    request: async () => {
+      const candidate = ++calls === 1
+        ? { value: '2030-01-07T08:00', evidence: '2030-01-07 08:00' }
+        : { value: '2030-01-10T20:00', evidence: '2030-01-07 08:00' }
+      const content = JSON.stringify({ deadline_at: { ...candidate, confidence: 1 } })
+      return Response.json({ choices: [{ message: { content } }] })
+    },
+  })
+  const result = await parse('text', body, true)
+  assert.equal(calls, 2)
+  assert.equal(result.fallback, true)
+  assert.equal(result.fields.deadline_at.value, '2030-01-10T20:00')
+})
+
 test('a draft is private and only one confirmation creates a schedulable assignment', async t => {
   const app = createApp()
   t.after(() => app.close())

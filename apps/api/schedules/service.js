@@ -1,9 +1,14 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { expandWeek } from './timetable.js'
+import { sameWorkload, weeklyWorkload } from './workload.js'
+import { explainItems, compareVersions } from './analysis.js'
 import {
   ScheduleError,
   dayKey,
   generatePlan,
   normalizeDay,
+  normalizeWeek,
   normalizeScheduleInput,
   parseInstant,
   summarizeSchedule,
@@ -17,6 +22,7 @@ export class MemoryScheduleRepository {
   constructor() {
     this.records = new Map()
     this.outbox = []
+    this.pending = Promise.resolve()
   }
 
   get(id) {
@@ -53,13 +59,27 @@ export class MemoryScheduleRepository {
     return structuredClone(stored)
   }
 
-  acceptWithOutbox(record, eventPayload) {
+  otherActive(owner, week) {
+    return [...this.records.values()]
+      .filter(r => r.owner === owner && r.week !== week && r.status === 'ACTIVE')
+      .map(r => ({ tasks: r.input.tasks, items: r.current.items }))
+  }
+
+  // 内存适配器也要把跨周检查与提交串行化，否则并发草稿都能看到相同的可用工时。
+  acceptWithOutbox(record, eventPayload, options) {
+    const result = this.pending.then(() => this.commit(record, eventPayload, options))
+    this.pending = result.catch(() => {})
+    return result
+  }
+
+  async commit(record, eventPayload, { validate, supplement = false } = {}) {
+    await validate?.()
     const current = this.records.get(record.id)
     if (
       !current ||
       current.owner !== record.owner ||
-      current.status !== 'DRAFT' ||
-      current.version !== record.version
+      current.status !== (supplement ? 'ACTIVE' : 'DRAFT') ||
+      current.version !== record.version - (supplement ? 1 : 0)
     ) {
       return { applied: false }
     }
@@ -83,8 +103,8 @@ export class MemoryScheduleRepository {
   }
 }
 
-function taskEstimates(record) {
-  return (record.input.tasks ?? []).map(task => ({
+function taskEstimates(input) {
+  return input.tasks.map(task => ({
     taskId: task.id,
     assignmentId: task.assignmentId,
     title: task.title,
@@ -97,21 +117,37 @@ function taskEstimates(record) {
 }
 
 function toView(record, snapshot) {
+  const input = snapshot.input ?? record.input
+  const previous = record.history.find(v => v.version === snapshot.version - 1)
+  const historical = snapshot.version !== record.version
   return structuredClone({
     id: record.id,
     week: record.week,
-    status: record.status,
+    status: historical ? snapshot.status ?? 'DRAFT' : record.status,
     version: snapshot.version,
     currentVersion: record.version,
     createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    acceptedAt: record.acceptedAt,
+    updatedAt: historical ? snapshot.createdAt : record.updatedAt,
+    acceptedAt: historical ? snapshot.acceptedAt ?? null : record.acceptedAt,
     items: snapshot.items,
     gaps: snapshot.gaps,
     risks: snapshot.risks,
     summary: snapshot.summary,
-    estimates: taskEstimates(record),
+    estimates: taskEstimates(input),
+    timetableVersion: input.timetableVersion ?? 0,
+    blocked: input.blocked,
+    availability: input.availability,
+    preferences: input.preferences,
+    decisions: explainItems(input, snapshot),
+    comparison: previous ? compareVersions(previous, snapshot) : null,
   })
+}
+
+function archiveInput(record) {
+  const prior = record.history.find(entry => entry.version === record.version)
+  prior.input = record.input
+  prior.status = record.status
+  prior.acceptedAt = record.acceptedAt
 }
 
 function requireVersion(record, provided) {
@@ -137,7 +173,13 @@ function findItem(items, itemId, action) {
   return item
 }
 
-function storedInput(normalized) {
+function manualReason(item) {
+  const action = item.locked ? '手动调整并固定' : '手动调整后解锁'
+  return action + '：已核对空闲时段、课程占用和截止时间，本次排入 ' + item.minutes + ' 分钟'
+}
+
+function storedInput(normalized, workloadTasks = []) {
+  const initial = new Map(workloadTasks.map(t => [t.id, t.initialMin]))
   return {
     // 必须保存排期周，否则后续移动/重排会回退到“当前日期所在周”。
     week: normalized.week,
@@ -155,6 +197,7 @@ function storedInput(normalized) {
       title: task.title,
       estimateMin: task.estimateMin,
       remainingMin: task.remainingMin,
+      initialMin: initial.get(task.id) ?? task.remainingMin,
       risk: task.risk,
       estimateSource: task.estimateSource,
       estimateBasis: task.estimateBasis,
@@ -200,13 +243,20 @@ export class ScheduleService {
   constructor({
     repository,
     listAssignments,
+    readConfirmed,
     getAvailability,
+    timetable,
     now = () => new Date(),
     idFactory = () => randomUUID(),
   } = {}) {
     this.repository = repository ?? new MemoryScheduleRepository()
     this.listAssignments = listAssignments
+    this.readConfirmed = readConfirmed ?? (listAssignments && (async owner => {
+      const result = await listAssignments(owner)
+      return (Array.isArray(result) ? result : result?.assignments ?? []).filter(a => a?.status === 'confirmed')
+    }))
     this.getAvailability = getAvailability
+    this.timetable = timetable
     this.now = now
     this.idFactory = idFactory
   }
@@ -214,6 +264,39 @@ export class ScheduleService {
   clockNowMs(value) {
     const raw = value ?? (typeof this.now === 'function' ? this.now() : this.now)
     return parseInstant(raw ?? new Date(), 'now').getTime()
+  }
+
+  async workload(owner, week, now, assignments, tasks, tx) {
+    if (tasks != null && !Array.isArray(tasks)) {
+      throw new ScheduleError('VALIDATION_ERROR', 'tasks 必须是数组')
+    }
+    const otherPlans = await this.repository.otherActive?.(owner, week, tx) ?? []
+    return weeklyWorkload({ week, now, assignments, tasks, otherPlans })
+  }
+
+  async weekView(owner, week, assignments) {
+    const record = await this.repository.findByOwnerWeek(owner, week)
+    const now = this.clockNowMs()
+    const workload = await this.workload(owner, week, now, assignments, record?.input.tasks)
+    // 其他周可能已经接手缺口。实时概览更新，已生效版本仍保留当时的完整决策记录。
+    let currentGaps
+    if (record?.status === 'ACTIVE') {
+      const remaining = new Map(workload.tasks.map(t => [t.id, t.remainingMin]))
+      const eligible = new Set(workload.totals.map(row => row.id))
+      const { tasks } = normalizeScheduleInput({ ...record.input, now })
+      for (const task of tasks) {
+        if (eligible.has(task.assignmentId)) task.remainingMin = remaining.get(task.id) ?? 0
+      }
+      currentGaps = summarizeSchedule({ tasks, items: record.current.items, nowMs: now }).gaps
+    }
+    return {
+      schedule: record ? toView(record, record.current) : null,
+      workload: workload.totals,
+      assignments,
+      currentGaps,
+      expiredBlocks: record?.status === 'DRAFT' && record.current.items.some(item => Date.parse(item.end) <= now),
+      stale: record?.status === 'DRAFT' && !sameWorkload(record.input.tasks, workload),
+    }
   }
 
   /**
@@ -244,7 +327,18 @@ export class ScheduleService {
       throw new ScheduleError('NO_ASSIGNMENTS', '没有已确认的作业，无法生成排期', 422)
     }
 
-    let availability = input.availability
+    const profile = await this.timetable?.(owner)
+    const week = normalizeWeek(input.week, nowMs)
+    // initialMin 只从服务端留存的任务读取。
+    const raw = Array.isArray(input.tasks)
+      ? input.tasks.map(t => t && ({ ...t, initialMin: undefined })) : input.tasks
+    const workload = await this.workload(owner, week, nowMs, assignments, raw)
+    if (!workload.assignments.length) {
+      throw new ScheduleError('NO_WEEK_WORK', '本周没有待排作业。请检查截止日期或其他周的生效计划。', 422)
+    }
+    assignments = workload.assignments
+    const weekly = profile && expandWeek(profile, week)
+    let availability = input.availability ?? weekly?.availability
     if (availability == null && typeof this.getAvailability === 'function') {
       availability = await this.getAvailability(owner)
     }
@@ -254,6 +348,10 @@ export class ScheduleService {
 
     // 丢弃客户端可能传入的 assignments，避免绕过作业确认。
     const { assignments: _untrustedAssignments, ...clientInput } = input
+    clientInput.tasks = workload.tasks
+    if (weekly && Array.isArray(input.blocked ?? [])) {
+      clientInput.blocked = [...(input.blocked ?? []), ...weekly.blocked]
+    }
     const normalized = normalizeScheduleInput({
       ...clientInput,
       assignments,
@@ -285,7 +383,8 @@ export class ScheduleService {
       week: normalized.week,
       status: 'DRAFT',
       version: 1,
-      input: storedInput(normalized),
+      input: { ...storedInput(normalized, workload.tasks), plannedAt: nowIso, timetableVersion: profile?.version ?? 0,
+        useStudyTemplate: input.availability == null, extraBlocks: input.blocked ?? [] },
       createdAt,
       updatedAt: createdAt,
       acceptedAt: null,
@@ -324,7 +423,7 @@ export class ScheduleService {
     return toView(record, snapshot)
   }
 
-  async patch(owner, id, body = {}) {
+  async patch(owner, id, body = {}, trusted = {}) {
     const record = await this.repository.get(id)
     if (!record || record.owner !== owner) {
       throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
@@ -347,11 +446,36 @@ export class ScheduleService {
 
     const nowMs = this.clockNowMs(body.now)
     const nowIso = new Date(nowMs).toISOString()
+    const profile = await this.timetable?.(owner)
+    const changed = profile && profile.version !== (record.input.timetableVersion ?? 0)
+    const full = replanRequested && resolveReplan(body.replan) === null
+    if (changed && !full &&
+        (replanRequested || !actions.every(a => a?.type === 'unlock' || a?.type === 'remove'))) {
+      throw new ScheduleError('STALE_TIMETABLE', '课表已更新，请先重新排期。', 409)
+    }
+    const refresh = full && profile
+    const weekly = refresh ? expandWeek(profile, record.week) : null
+    const extraBlocks = record.input.extraBlocks ?? record.input.blocked
+    const assignments = full
+      ? trusted.assignments ?? await this.readConfirmed?.(owner) ?? record.input.assignments
+      : record.input.assignments
+    const workload = full ? await this.workload(owner, record.week, nowMs, assignments, record.input.tasks) : null
     const normalized = normalizeScheduleInput({
       ...record.input,
+      assignments: workload?.assignments ?? assignments,
+      tasks: workload?.tasks ?? record.input.tasks,
+      ...(weekly && {
+        blocked: [...extraBlocks, ...weekly.blocked],
+        availability: record.input.useStudyTemplate ? weekly.availability : record.input.availability,
+      }),
       week: record.week,
       now: nowIso,
     })
+    archiveInput(record)
+    if (full) {
+      record.input = { ...record.input, ...storedInput(normalized, workload.tasks), extraBlocks, plannedAt: nowIso,
+        timetableVersion: profile?.version ?? 0 }
+    }
     const taskMap = new Map(normalized.tasks.map(task => [task.id, task]))
     let items = structuredClone(record.current.items)
 
@@ -364,6 +488,7 @@ export class ScheduleService {
         case 'unlock': {
           const item = findItem(items, String(action.itemId ?? ''), action.type)
           item.locked = action.type === 'lock' ? action.locked !== false : false
+          if (item.adjusted) item.reason = manualReason(item)
           break
         }
         case 'move': {
@@ -391,7 +516,7 @@ export class ScheduleService {
           item.adjusted = true
           // D10：人工拖动/移动后的时间块默认固定，后续重排不得静默移动。
           item.locked = true
-          item.reason = `手动调整并固定：${item.reason.replace(/^手动调整并固定：|^手动调整：/, '')}`
+          item.reason = manualReason(item)
           break
         }
         case 'remove': {
@@ -413,9 +538,25 @@ export class ScheduleService {
       const kept = items.filter(
         item => item.locked || (scopeSet && !scopeSet.has(dayKey(item.start))),
       )
+      if (changed && weekly) {
+        for (const item of kept) {
+          const within = normalized.availability.some(slot =>
+            slot.startMs <= Date.parse(item.start) && slot.endMs >= Date.parse(item.end))
+          const collision = normalized.blocked.some(b =>
+            b.startMs < Date.parse(item.end) && b.endMs > Date.parse(item.start))
+          if (!within || collision) throw new ScheduleError('FIXED_ITEM_CONFLICT',
+            '「' + item.title + '」已锁定，与新课表冲突。请先解锁该时间块。', 409)
+        }
+      }
       const keptMinutes = new Map()
       for (const item of kept) {
+        if (full && Date.parse(item.end) <= nowMs) {
+          throw new ScheduleError('FIXED_ITEM_CONFLICT', '「' + item.title + '」已结束，请先解锁或移出。', 409)
+        }
         keptMinutes.set(item.taskId, (keptMinutes.get(item.taskId) ?? 0) + item.minutes)
+        if (!taskMap.has(item.taskId) || keptMinutes.get(item.taskId) > taskMap.get(item.taskId).remainingMin) {
+          throw new ScheduleError('FIXED_ITEM_CONFLICT', '「' + item.title + '」已过截止时间或已在其他周安排，请先解锁或移出。', 409)
+        }
       }
       const tasksForPlan = record.input.tasks.map(task => {
         const base = task.remainingMin ?? task.estimateMin
@@ -447,6 +588,7 @@ export class ScheduleService {
     const nextVersion = record.version + 1
     const snapshot = {
       version: nextVersion,
+      operation: replanRequested ? 'replan' : 'edit',
       items,
       gaps,
       risks,
@@ -504,7 +646,85 @@ export class ScheduleService {
     }
     requireVersion(record, body.version)
 
-    const nowIso = new Date(this.clockNowMs(body.now)).toISOString()
+    const nowMs = this.clockNowMs(body.now)
+    if (!record.input.tasks.length || record.current.items.some(item => Date.parse(item.end) <= nowMs)) {
+      throw new ScheduleError('STALE_BLOCKS', '草稿没有待排作业或已有时间块结束，请重新排期。', 409)
+    }
+    return this.activate(record, nowMs)
+  }
+
+  // 生效后的追加仅使用空余容量。预览不写库，确认时重新计算并比对学生看过的结果。
+  async supplement(owner, id, body, assignments, confirm) {
+    const record = await this.repository.get(id)
+    if (!record || record.owner !== owner) throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到周计划', 404)
+    requireVersion(record, body.version)
+    if (record.status !== 'ACTIVE') throw new ScheduleError('NOT_ACTIVE', '请使用草稿的重新排期功能。', 409)
+    const now = this.clockNowMs()
+    const nowIso = new Date(now).toISOString()
+    const covered = record.input.assignments.map(a => a.id)
+    const workload = await this.workload(owner, record.week, now, assignments.filter(a => !covered.includes(a.id)))
+    if (!workload.tasks.length) throw new ScheduleError('NO_NEW_WORK', '没有可补排的新作业，请刷新周计划。', 409)
+    const profile = await this.timetable?.(owner) ?? { version: 0, study: [], classes: [] }
+    const weekly = expandWeek(profile, record.week)
+    const extraBlocks = record.input.extraBlocks ?? []
+    const input = {
+      week: record.week, now: Math.ceil(now / MINUTE_MS) * MINUTE_MS,
+      assignments: workload.assignments, tasks: workload.tasks,
+      preferences: record.input.preferences,
+      availability: record.input.useStudyTemplate ? weekly.availability : record.input.availability,
+      blocked: [...extraBlocks, ...weekly.blocked],
+    }
+    const planned = generatePlan(input, { reserved: record.current.items })
+    const addition = storedInput(normalizeScheduleInput(input), workload.tasks)
+    const preview = {
+      version: record.version, timetableVersion: profile.version,
+      assignmentIds: addition.assignments.map(a => a.id),
+      items: planned.items, gaps: planned.gaps, summary: planned.summary,
+    }
+    if (!confirm) return preview
+    if (!isDeepStrictEqual(body.preview, preview)) {
+      throw new ScheduleError('PREVIEW_CHANGED', '补排结果已变化，请重新预览后确认。', 409)
+    }
+    archiveInput(record)
+    record.input = {
+      ...record.input, ...addition, timetableVersion: profile.version,
+      assignments: [...record.input.assignments, ...addition.assignments],
+      tasks: [...record.input.tasks, ...addition.tasks],
+      plannedAt: new Date(input.now).toISOString(),
+    }
+    const items = [...record.current.items, ...planned.items].sort((a, b) => a.start.localeCompare(b.start))
+    const { tasks } = normalizeScheduleInput({ ...record.input, now })
+    record.version += 1
+    record.current = {
+      version: record.version, createdAt: nowIso, operation: 'supplement', items,
+      ...summarizeSchedule({ tasks, items, nowMs: now }),
+    }
+    record.history.push(record.current)
+    return this.activate(record, now, covered)
+  }
+
+  async activate(record, nowMs, covered = null) {
+    const { owner, id } = record
+    const nowIso = new Date(nowMs).toISOString()
+    const supplement = covered !== null
+    // 外部作业源不能占用本地数据库事务。内置存储在取得用户行锁后再读取。
+    const external = this.listAssignments ? await this.readConfirmed(owner) : null
+    const validate = async tx => {
+      const assignments = external ?? await this.readConfirmed?.(owner, tx) ?? record.input.assignments
+      const pending = assignments.filter(a => !covered?.includes(a.id))
+      const stored = record.input.tasks.filter(t => !covered?.includes(t.assignmentId))
+      const latest = await this.workload(owner, record.week, nowMs, pending, stored, tx)
+      if (!sameWorkload(stored, latest)) {
+        throw new ScheduleError('STALE_ASSIGNMENTS', '作业或其他周的生效计划已变化，请刷新后重新排期。', 409)
+      }
+      const remaining = new Map(stored.map(task => [task.id, task.remainingMin]))
+      for (const item of record.current.items) {
+        if (covered?.includes(item.assignmentId)) continue
+        const left = (remaining.get(item.taskId) ?? 0) - item.minutes
+        if (left < 0) throw new ScheduleError('OVERBOOKED', '时间块超出任务剩余工时，请重新排期。', 409)
+        remaining.set(item.taskId, left)
+      }
+    }
     const candidate = structuredClone(record)
     candidate.status = 'ACTIVE'
     candidate.acceptedAt = nowIso
@@ -530,12 +750,13 @@ export class ScheduleService {
     }
 
     if (typeof this.repository.acceptWithOutbox === 'function') {
-      const result = await this.repository.acceptWithOutbox(candidate, eventPayload)
+      const result = await this.repository.acceptWithOutbox(candidate, eventPayload, { validate, supplement })
       if (result && result.applied === false) {
         const latest = await this.repository.get(id)
         if (!latest || latest.owner !== owner) {
           throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期草稿', 404)
         }
+        if (supplement) throw new ScheduleError('VERSION_CONFLICT', '计划已更新，请刷新后重新预览。', 409)
         if (latest.status === 'ACTIVE') {
           throw new ScheduleError('SCHEDULE_ALREADY_ACCEPTED', '该排期已接受，请勿重复提交', 409, {
             status: latest.status,
@@ -550,7 +771,7 @@ export class ScheduleService {
         }
         throw new ScheduleError('VERSION_CONFLICT', '草稿版本已变化，请刷新后重试', 409, {
           currentVersion: latest.version,
-          providedVersion: body.version,
+          providedVersion: record.version,
         })
       }
       const saved = result?.record ?? candidate
@@ -558,9 +779,10 @@ export class ScheduleService {
     }
 
     // 兼容没有 Outbox 内存端口：仍以同一乐观锁条件保存，绝不无条件覆盖。
+    await validate()
     const saved = await this.repository.save(candidate, {
-      expectedVersion: record.version,
-      expectedStatus: 'DRAFT',
+      expectedVersion: record.version - (supplement ? 1 : 0),
+      expectedStatus: supplement ? 'ACTIVE' : 'DRAFT',
     })
     if (!saved) {
       const latest = await this.repository.get(id)
@@ -572,7 +794,7 @@ export class ScheduleService {
       }
       throw new ScheduleError('VERSION_CONFLICT', '草稿状态已变化，请刷新后重试', 409, {
         currentVersion: latest?.version ?? null,
-        providedVersion: body.version,
+        providedVersion: record.version - (supplement ? 1 : 0),
       })
     }
     return toView(saved, saved.current)

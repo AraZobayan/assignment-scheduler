@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { isUuid } from '../identity.js'
+import { getTimetable } from './timetable.js'
+import { ScheduleError } from './scheduler.js'
 
 export const SCHEDULE_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS timetables (
+    owner_id uuid PRIMARY KEY,
+    profile jsonb,
+    version integer NOT NULL DEFAULT 0
+  );
   CREATE TABLE IF NOT EXISTS schedules (
     id uuid PRIMARY KEY,
     owner_id uuid NOT NULL,
@@ -81,6 +88,13 @@ export class PgScheduleRepository {
     return rowToRecord(rows[0])
   }
 
+  async otherActive(owner, week, tx = this.database) {
+    const { rows } = await tx.query(
+      `SELECT input->'tasks' AS tasks, current->'items' AS items FROM schedules
+       WHERE owner_id=$1 AND week<>$2 AND status='ACTIVE' ORDER BY week`, [owner, week])
+    return rows
+  }
+
   /**
    * 只创建，不覆盖。并发创建同一 owner/week 时由唯一约束裁决，返回 false 交给
    * 服务层转换为 SCHEDULE_EXISTS，而不是静默更新另一条排期。
@@ -133,9 +147,20 @@ export class PgScheduleRepository {
    * 接口；PostgreSQL 则使用单独连接上的 BEGIN/COMMIT。条件 UPDATE 是并发裁决点：
    * 同版本只有一个请求能把 DRAFT 改为 ACTIVE。
    */
-  async acceptWithOutbox(record, eventPayload) {
+  async acceptWithOutbox(record, eventPayload, { validate, supplement = false } = {}) {
     return this.database.transaction(async tx => {
-      const updated = await tx.query(
+      const profile = await getTimetable(tx, record.owner, true)
+      if (profile.version !== (record.input.timetableVersion ?? 0)) {
+        throw new ScheduleError('STALE_TIMETABLE', '课表已变更，请先重新排期再接受。', 409)
+      }
+      await validate?.(tx)
+      const updated = supplement ? await tx.query(
+        `UPDATE schedules SET version=$3, input=$4, current=$5, history=$6,
+           updated_at=$7, accepted_at=$7
+         WHERE id=$1 AND owner_id=$2 AND status='ACTIVE' AND version=$8 RETURNING *`,
+        [record.id, record.owner, record.version, JSON.stringify(record.input),
+          JSON.stringify(record.current), JSON.stringify(record.history), record.acceptedAt, record.version - 1],
+      ) : await tx.query(
         `UPDATE schedules
          SET status = $2, updated_at = $3, accepted_at = $4
          WHERE id = $1 AND owner_id = $6 AND status = 'DRAFT' AND version = $5

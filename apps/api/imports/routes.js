@@ -21,6 +21,7 @@ export async function importRoutes(app, options) {
   app.addHook('onClose', async () => store.close())
 
   app.get('/api/assignments', async req => ({
+    ...(options.demo && { demo: true }),
     assignments: await store.list(req.owner),
     aiAvailable: Boolean(gateway?.url && gateway?.model),
   }))
@@ -62,4 +63,5 @@ export async function importRoutes(app, options) {
     if (result.conflict) return reply.code(409).send({ message: '该作业已确认，请查看已导入的作业。' })
     return reply.code(result.created ? 201 : 200).send({ assignmentId: result.assignment.id, assignment: result.assignment })
   })
+  return store
 }

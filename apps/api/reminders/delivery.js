@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { smtpNotifier } from '../mail.js'
 import { isUuid } from '../identity.js'
 import { deferForQuietHours } from './rule.js'
 import { ReminderError, iso, reminderNotificationView, reminderView } from './service.js'
@@ -80,6 +81,8 @@ function webhookNotifier(name, { url, token, fetchImpl, timeoutMs }) {
  */
 export function createHttpNotifiers({
   env = process.env,
+  database,
+  mailer,
   fetchImpl = globalThis.fetch,
   timeoutMs = Number(env.REMINDER_HTTP_TIMEOUT_MS || 8000),
 } = {}) {
@@ -95,7 +98,7 @@ export function createHttpNotifiers({
   )
   map.set(
     'email',
-    webhookNotifier('email', {
+    mailer ? smtpNotifier(database, mailer) : webhookNotifier('email', {
       url: env.REMINDER_EMAIL_URL,
       token: env.REMINDER_EMAIL_TOKEN,
       fetchImpl,

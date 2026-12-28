@@ -1,5 +1,6 @@
 import { Queue, Worker } from 'bullmq'
 import { openDatabase } from '../api/database.js'
+import { createQQMail } from '../api/mail.js'
 import { OutboxRelay } from '../api/outbox/relay.js'
 import { createHttpNotifiers, DeliveryService } from '../api/reminders/delivery.js'
 import { ReminderService } from '../api/reminders/service.js'
@@ -22,10 +23,13 @@ if (!process.env.DATABASE_URL) {
 }
 
 const database = await openDatabase({ databaseUrl: process.env.DATABASE_URL })
-const reminderService = new ReminderService({ database })
+const mailer = createQQMail()
+const reminderService = new ReminderService({
+  database, personalMail: !!mailer || !process.env.REMINDER_EMAIL_URL,
+})
 const deliveryService = new DeliveryService({
   database,
-  notifiers: createHttpNotifiers({ env: process.env }),
+  notifiers: createHttpNotifiers({ database, mailer }),
 })
 const eventsQueue = new Queue(eventQueueName, { connection })
 const relay = new OutboxRelay({ database, queue: eventsQueue })

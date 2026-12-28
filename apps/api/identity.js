@@ -15,12 +15,13 @@ function uuidFromText(value) {
  * 根作用域的开发身份。imports 和 schedules 必须共用同一个 owner，否则同一个浏览器
  * 能导入作业却看不到自己的排期。
  */
-export function registerOwnerIdentity(app) {
+export function registerOwnerIdentity(app, demo = false) {
+  const name = demo ? 'scheduler_demo' : 'scheduler_owner'
   app.decorateRequest('owner', null)
   app.addHook('onRequest', async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const cookie = request.headers?.cookie
-    const ownerCookie = cookie?.match(/(?:^|;\s*)scheduler_owner=([^;]+)/)?.[1]
+    const ownerCookie = cookie?.split(/;\s*/).find(part => part.startsWith(name + '='))?.slice(name.length + 1)
     if (isUuid(ownerCookie)) {
       request.owner = ownerCookie
       return
@@ -28,7 +29,7 @@ export function registerOwnerIdentity(app) {
     request.owner = randomUUID()
     reply.header(
       'Set-Cookie',
-      `scheduler_owner=${request.owner}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=31536000`,
+      `${name}=${request.owner}; Path=/api; HttpOnly; SameSite=Strict; Max-Age=31536000`,
     )
   })
 }

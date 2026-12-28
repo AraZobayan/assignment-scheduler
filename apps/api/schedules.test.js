@@ -18,6 +18,27 @@ function ms(value) {
 
 const confirmedSampleAssignments = async () => cloneSampleInput().assignments
 
+test('同一任务连续拆块，尽量不留下小于最短块的尾数，也不挤占缓冲', () => {
+  const slot = (start, end) => ({
+    start: '2030-01-07T' + start, end: '2030-01-07T' + end, confidence: 'confirmed',
+  })
+  const plan = (estimateMin, ...availability) => generatePlan({
+    now: '2030-01-07T08:00', week: '2030-01-07',
+    assignments: [{ id: 'a', course: '数据库', title: '实验', dueAt: '2030-01-08T08:00' }],
+    tasks: [{ id: 't', assignmentId: 'a', estimateMin }], availability,
+  })
+  const long = plan(180, slot('18:00', '22:00'))
+  assert.deepEqual(long.items.map(i => i.minutes), [120, 60])
+  assertNoOverlap(long.items)
+  assert.equal(long.summary.unscheduledMinutes, 0)
+  const a = slot('09:00', '11:00')
+  const b = slot('13:00', '15:00')
+  assert.deepEqual(plan(100, a, b).items.map(i => i.minutes), [85, 15])
+  assert.deepEqual(plan(130, slot('18:00', '22:00')).items.map(i => i.minutes), [115, 15])
+  assert.equal(plan(100, a).summary.unscheduledMinutes, 4)
+  assert.equal(plan(200, slot('18:00', '22:00')).summary.scheduledMinutes, 192)
+})
+
 function assertNoOverlap(items) {
   const sorted = [...items].sort((a, b) => ms(a.start) - ms(b.start))
   for (let i = 1; i < sorted.length; i += 1) {
@@ -406,6 +427,7 @@ test('草稿：手动移动后自动锁定，重排不会回到原时间', async
   assert.equal(movedItem.adjusted, true)
   assert.equal(movedItem.locked, true)
   assert.match(movedItem.reason, /^手动调整并固定：/)
+  assert.equal(moved.comparison.changes.find(c => c.after?.id === codeItem.id).kind, 'moved')
 
   const replanned = await service.patch('alice', draft.id, {
     version: 2,
@@ -416,6 +438,11 @@ test('草稿：手动移动后自动锁定，重排不会回到原时间', async
   assert.equal(after.start, movedItem.start)
   assert.equal(after.end, movedItem.end)
   assert.equal(after.locked, true)
+  const unlocked = await service.patch('alice', draft.id, {
+    version: 3, actions: [{ type: 'unlock', itemId: after.id }],
+  })
+  assert.equal(unlocked.comparison.changes[0].kind, 'unlocked')
+  assert.match(unlocked.items.find(i => i.id === after.id).reason, /解锁/)
 })
 
 test('草稿：请求体里的未入库作业不能绕过确认，只使用服务端已确认作业', async () => {
