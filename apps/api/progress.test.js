@@ -8,15 +8,15 @@ import { PgScheduleRepository } from './schedules/repository.js'
 import { ScheduleError } from './schedules/scheduler.js'
 import { ScheduleService } from './schedules/service.js'
 
-function buildInput({ twoTasks = false } = {}) {
+function buildInput({ twoTasks = false, oneSlot = false } = {}) {
   const tasks = twoTasks
     ? [
         {
           id: 't1',
           assignmentId: 'a1',
           title: '数据库设计',
-          estimateMin: 60,
-          remainingMin: 60,
+          estimateMin: 120,
+          remainingMin: 120,
           risk: 'normal',
           estimateSource: 'rules',
           estimateBasis: '规则估算',
@@ -58,20 +58,29 @@ function buildInput({ twoTasks = false } = {}) {
   return {
     week: '2027-02-08',
     assignments,
-    availability: [
-      {
-        id: 's1',
-        start: '2027-02-08T09:00:00',
-        end: '2027-02-08T11:00:00',
-        confidence: 'confirmed',
-      },
-      {
-        id: 's2',
-        start: '2027-02-08T11:00:00',
-        end: '2027-02-08T13:00:00',
-        confidence: 'confirmed',
-      },
-    ],
+    availability: oneSlot
+      ? [
+          {
+            id: 's1',
+            start: '2027-02-08T09:00:00',
+            end: '2027-02-08T10:00:00',
+            confidence: 'confirmed',
+          },
+        ]
+      : [
+          {
+            id: 's1',
+            start: '2027-02-08T09:00:00',
+            end: '2027-02-08T11:00:00',
+            confidence: 'confirmed',
+          },
+          {
+            id: 's2',
+            start: '2027-02-08T11:00:00',
+            end: '2027-02-08T13:00:00',
+            confidence: 'confirmed',
+          },
+        ],
     preferences: { bufferRatio: 0, minChunk: 15, maxChunk: 120 },
     tasks,
   }
@@ -482,7 +491,9 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
 })
 
 test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时和完成状态', async t => {
-  const { scheduleService, progressService, owner, draft } = await setup(t)
+  const { scheduleService, progressService, owner, draft } = await setup(t, { oneSlot: true })
+  assert.equal(draft.items.length, 1)
+  assert.equal(draft.items[0].minutes, 60)
   const first = draft.items[0]
   await progressService.record(owner, draft.id, first.id, {
     scheduleVersion: 1,
@@ -497,9 +508,15 @@ test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时�
   const week2Input = {
     ...base,
     week: '2027-02-15',
+    assignments: [
+      {
+        ...base.assignments[0],
+        dueAt: '2027-02-20T23:59:00',
+      },
+    ],
     availability: [
       {
-        id: 'w2',
+        id: 'w2-1',
         start: '2027-02-15T09:00:00',
         end: '2027-02-15T11:00:00',
         confidence: 'confirmed',
@@ -507,8 +524,10 @@ test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时�
     ],
   }
   const week2 = await scheduleService.generate(owner, week2Input, {
-    assignments: base.assignments,
+    assignments: week2Input.assignments,
   })
+  assert.equal(week2.items.length, 1)
+  assert.equal(week2.items[0].minutes, 120)
   await scheduleService.accept(owner, week2.id, {
     version: week2.version,
     now: '2027-02-08T00:55:00.000Z',
@@ -550,10 +569,11 @@ test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时�
 test('下周生成排期时不再把已完成任务排入', async t => {
   const { progressService, scheduleService, owner, draft, database } = await setup(t, {
     twoTasks: true,
+    oneSlot: true,
   })
-  const [first, second] = draft.items
+  const [first] = draft.items
   assert.equal(first.taskId, 't1')
-  assert.equal(second.taskId, 't2')
+  assert.equal(first.minutes, 60)
   await progressService.record(owner, draft.id, first.id, {
     scheduleVersion: 1,
     revision: 0,

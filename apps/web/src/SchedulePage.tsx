@@ -1,440 +1,855 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
-  AlertTriangle,
-  Calendar,
+  ArrowRight,
+  Bell,
+  BookOpen,
   Check,
-  Clock,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  Clock3,
+  FileText,
+  Flag,
+  GraduationCap,
+  LockKeyhole,
   Plus,
-  RefreshCw,
-  RotateCcw,
+  RotateCw,
+  Sparkles,
   Trash2,
+  Unlock,
+  CalendarDays,
 } from 'lucide-react'
-import { ProgressDialog } from './ProgressDialog'
+import { api, type ApiError } from './api'
 import { RecoveryDialog } from './RecoveryDialog'
-import { ApiError } from './http'
+import { ProgressDialog } from './ProgressDialog'
+import { scheduleApi, type ProgressItem, type ProgressSummary } from './scheduleApi'
+import { formatMinutes, formatBeijingDateTime, statusText } from './scheduleFormat'
+import { CompareButton, Comparison, DecisionPanel, SupplementDetails, changeLabels, coverage } from './PlanInsights'
 import {
-  scheduleApi,
   type Assignment,
-  type ProgressItem,
-  type ProgressSummary,
-  type ScheduleView,
-  type TaskProgress,
-} from './scheduleApi'
-import {
-  formatBeijingDateTime,
-  formatBeijingDay,
-  formatBeijingTime,
-  formatMinutes,
-  statusText,
-} from './scheduleFormat'
+  type Profile,
+  type Block,
+  type Plan,
+  type Preview,
+  type WeekData,
+  type Go,
+  local,
+  addDay,
+  dateLabel,
+  weekNames,
+  when,
+  monday,
+  message,
+  duration,
+  Modal,
+} from './shared'
 
-type Props = {
-  assignments: Assignment[]
-  onGoImport: () => void
-}
-
-type AvailabilityRow = { key: number; day: number; start: string; end: string }
-
-const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
-let rowSeed = 0
-
-function defaultAvailability(): AvailabilityRow[] {
-  const rows: AvailabilityRow[] = []
-  for (let day = 1; day <= 5; day += 1) {
-    rows.push({ key: ++rowSeed, day, start: '19:00', end: '22:00' })
+const mins = (time: string) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5))
+const time = (v: string) => local(v).slice(11)
+const day = (v: string) => local(v).slice(0, 10)
+function position(start: string, end: string, first: number) {
+  const delta = (mins(end) || 1440) - mins(start)
+  return {
+    top: 'calc(' + (mins(start) - first * 60) / 60 + ' * var(--hour) + 2px)',
+    height: 'calc(' + delta / 60 + ' * var(--hour) - 4px)',
   }
-  rows.push({ key: ++rowSeed, day: 6, start: '10:00', end: '12:00' })
-  rows.push({ key: ++rowSeed, day: 6, start: '14:00', end: '18:00' })
-  rows.push({ key: ++rowSeed, day: 7, start: '14:00', end: '18:00' })
-  return rows
 }
-
-function beijingToday() {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(new Date())
+const hue = (name: string) =>
+  ['violet', 'blue', 'sand', 'rose'][Array.from(name).reduce((a, c) => a + c.charCodeAt(0), 0) % 4]
+type Props = {
+  week: string
+  setWeek: (s: string) => void
+  profile: Profile
+  go: Go
+  refresh: () => Promise<void>
 }
-
-function mondayOf(date: string) {
-  const day = new Date(`${date}T00:00:00Z`)
-  const offset = (day.getUTCDay() + 6) % 7
-  day.setUTCDate(day.getUTCDate() - offset)
-  return day.toISOString().slice(0, 10)
-}
-
-function addDays(date: string, offset: number) {
-  const day = new Date(`${date}T00:00:00Z`)
-  day.setUTCDate(day.getUTCDate() + offset)
-  return day.toISOString().slice(0, 10)
-}
-
-function messageOf(caught: unknown) {
-  return caught instanceof Error && !(caught instanceof TypeError)
-    ? caught.message
-    : '请检查 API 连接后重试。'
-}
-
-export function SchedulePage({ assignments, onGoImport }: Props) {
-  const [week, setWeek] = useState(() => mondayOf(beijingToday()))
-  const [rows, setRows] = useState<AvailabilityRow[]>(() => defaultAvailability())
-  const [schedule, setSchedule] = useState<ScheduleView | null>(null)
-  const [progress, setProgress] = useState<ProgressSummary | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState('')
+export default function SchedulePage({ week, setWeek, profile, go, refresh }: Props) {
+  const [context, setContext] = useState<WeekData>()
+  const plan = context?.schedule
+  const [preview, setPreview] = useState<Preview>()
+  const [deadlines, setDeadlines] = useState<Assignment[]>([])
+  const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
+  const [popup, setPopup] = useState<'accept' | 'done' | 'compare' | 'supplement' | 'recover' | 'deadlines' | Assignment | Block>()
+  const [recovery, setRecovery] = useState<{ taskId?: string; remainingMinutes?: number }>({})
+  const [progress, setProgress] = useState<ProgressSummary>()
+  const [progressError, setProgressError] = useState('')
+  const [progressFor, setProgressFor] = useState<Block>()
   const [notice, setNotice] = useState('')
-  const [progressTarget, setProgressTarget] = useState<ProgressItem | null>(null)
-  const [recoveryTask, setRecoveryTask] = useState<TaskProgress | null>(null)
-  const request = useRef(0)
-
-  useEffect(() => {
-    const current = ++request.current
-    setSchedule(null)
-    setProgress(null)
-    setProgressTarget(null)
-    setRecoveryTask(null)
-    setNotice('')
+  const [move, setMove] = useState('')
+  const [version, setVersion] = useState(0)
+  const [showStudy, setStudy] = useState(false)
+  const [picked, setPicked] = useState('')
+  const active = plan?.status === 'ACTIVE'
+  const changed = plan && !active && profile.version !== plan.timetableVersion
+  const workload = new Map(context?.workload.map(row => [row.id, row]))
+  const confirmed = context?.assignments ?? []
+  const covered = new Set(plan?.estimates.map(e => e.assignmentId))
+  const assignments = confirmed.filter(a => covered.has(a.id) || workload.get(a.id)?.minutes)
+  const pending = plan ? assignments.filter(a => !covered.has(a.id)) : []
+  const pendingMinutes = pending.reduce((sum, a) => sum + (workload.get(a.id)?.minutes ?? 0), 0)
+  const reserved = context?.workload.reduce((sum, row) => sum + row.reservedMinutes, 0) ?? 0
+  const stale = !active && (context?.stale || context?.expiredBlocks || pending.length > 0)
+  const changes = new Map(plan?.comparison?.changes.map(c => [c.after?.id, c.kind]))
+  const items = plan?.items ?? []
+  const days = weekNames.map((_, i) => addDay(week, i))
+  const today = day(new Date().toISOString())
+  const allTimes = [
+    ...profile.classes,
+    ...(showStudy ? profile.study : []),
+    ...items.map((b) => ({ start: time(b.start), end: time(b.end) })),
+  ]
+  const first = Math.min(8, ...allTimes.map((s) => Math.floor(mins(s.start) / 60)))
+  const last = Math.max(19, ...allTimes.map((s) => Math.ceil((mins(s.end) || 1440) / 60)))
+  const gaps = context?.currentGaps ?? plan?.gaps ?? []
+  const allocated = plan?.summary.scheduledMinutes ?? 0
+  const missing = gaps.reduce((sum, gap) => sum + gap.remainingMinutes, 0)
+  const pct = coverage({ scheduledMinutes: allocated, unscheduledMinutes: missing + pendingMinutes })
+  const due = confirmed.filter((a) => days.includes(day(a.dueAt)))
+    .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))
+  const close = () => {
+    setPopup(undefined)
     setError('')
-    setLoading(true)
-    scheduleApi
-      .week(week)
-      .then(async result => {
-        const nextProgress = result.schedule?.status === 'ACTIVE'
-          ? await scheduleApi.progress(result.schedule.id)
-          : null
-        if (current !== request.current) return
-        setSchedule(result.schedule)
-        setProgress(nextProgress)
+    setPicked('')
+  }
+  const progressReady = !!progress && progress.scheduleId === plan?.id && progress.scheduleVersion === plan?.version
+  const completedTaskIds = progressReady
+    ? progress.tasks.filter(t => t.completed).map(t => t.taskId)
+    : []
+  const incompleteEstimates = (plan?.estimates ?? []).filter(e => !completedTaskIds.includes(e.taskId))
+  const changeWeek = (w: string) => {
+    setContext(undefined)
+    setBusy(true)
+    setWeek(w)
+    setPicked('')
+  }
+  useEffect(() => {
+    let live = true
+    setBusy(true)
+    setError('')
+    api<WeekData>('schedules?week=' + week)
+      .then((r) => {
+        if (live) setContext(r)
       })
-      .catch(caught => {
-        if (current === request.current) setError(messageOf(caught))
+      .catch((e) => {
+        if (live) setError(message(e))
       })
       .finally(() => {
-        if (current === request.current) setLoading(false)
+        if (live) setBusy(false)
       })
-  }, [week])
-
-  async function refreshCurrent() {
-    const result = await scheduleApi.week(week)
-    const nextProgress = result.schedule?.status === 'ACTIVE'
-      ? await scheduleApi.progress(result.schedule.id)
-      : null
-    setSchedule(result.schedule)
-    setProgress(nextProgress)
-  }
-
-  function availabilityPayload() {
-    if (!rows.length) throw Error('至少保留一段可用时间。')
-    for (const [index, row] of rows.entries()) {
-      if (!row.start || !row.end || row.end <= row.start) {
-        throw Error(`第 ${index + 1} 行可用时间的结束时间必须晚于开始时间。`)
-      }
+    return () => {
+      live = false
     }
-    return rows.map(row => {
-      const date = addDays(week, row.day - 1)
-      return {
-        id: `slot-${row.key}`,
-        start: `${date}T${row.start}:00+08:00`,
-        end: `${date}T${row.end}:00+08:00`,
-        confidence: 'confirmed',
-      }
-    })
-  }
-
-  async function generate() {
-    if (!assignments.length) {
-      setError('请先在“导入作业”页确认至少一份作业，再生成排期。')
+  }, [week, version])
+  useEffect(() => {
+    let live = true
+    setProgressError('')
+    if (!plan || plan.status !== 'ACTIVE') {
+      setProgress(undefined)
       return
     }
-    let availability
-    try {
-      availability = availabilityPayload()
-    } catch (caught) {
-      setError(messageOf(caught))
-      return
+    scheduleApi.progress(plan.id)
+      .then(next => {
+        if (live) setProgress(next)
+      })
+      .catch(e => {
+        if (live) setProgressError(message(e))
+      })
+    return () => {
+      live = false
     }
-    setBusy('generate')
-    setError('')
+  }, [plan?.id, plan?.status, plan?.version, version])
+  function showPlan(schedule: Plan) {
+    setContext(previous => previous && { ...previous, schedule, currentGaps: undefined })
+  }
+  function openRecovery(taskId?: string, remainingMinutes?: number) {
     setNotice('')
-    try {
-      const created = await scheduleApi.create(week, availability)
-      setSchedule(created)
-      setProgress(null)
-      setNotice('排期草稿已生成。确认时间块后点击“接受排期”，排期才会生效。')
-    } catch (caught) {
-      setError(messageOf(caught))
-      if (caught instanceof ApiError && caught.code === 'SCHEDULE_EXISTS') {
-        void refreshCurrent().catch(() => undefined)
-      }
-    } finally {
-      setBusy('')
-    }
+    setRecovery({ taskId, remainingMinutes })
+    setPopup('recover')
+    setError('')
   }
-
-  async function accept() {
-    if (!schedule) return
-    setBusy('accept')
+  async function execute(mode: 'plan' | 'accept' | 'edit', action?: object) {
+    setBusy(true)
     setError('')
     try {
-      await scheduleApi.accept(schedule.id, schedule.version)
-      await refreshCurrent()
-      setNotice('排期已生效。现在可以按时间块记录学习进度，并根据剩余工时预览重排。')
-    } catch (caught) {
-      setError(messageOf(caught))
-      if (caught instanceof ApiError && caught.code === 'VERSION_CONFLICT') {
-        void refreshCurrent().catch(() => undefined)
-      }
+      const next = plan
+        ? await api<Plan>(
+            'schedules/' + plan.id + (mode === 'accept' ? '/accept' : ''),
+            mode === 'accept' ? 'POST' : 'PATCH',
+            {
+              version: plan.version,
+              ...(mode === 'plan'
+                ? { replan: true }
+                : action
+                  ? { actions: [action] }
+                  : {}),
+            },
+          )
+        : await api<Plan>('schedules', 'POST', { week })
+      showPlan(next)
+      setPopup(mode === 'accept' ? 'done' : undefined)
+      if (mode === 'plan' || context?.expiredBlocks) setVersion(v => v + 1)
+      if (mode === 'accept') void refresh()
+    } catch (e) {
+      setError(message(e))
     } finally {
-      setBusy('')
+      setBusy(false)
     }
   }
-
-  async function recovered() {
-    if (!schedule) return
-    await refreshCurrent()
-    setNotice('已按剩余工时重排并生成新版本，原排期保留在版本历史中。')
+  async function supplement(confirm: boolean) {
+    if (!plan) return
+    setBusy(true)
+    setError('')
+    const path = 'schedules/' + plan.id + '/supplement'
+    try {
+      if (!confirm) {
+        setPreview(await api<Preview>(path, 'POST', { version: plan.version }))
+        setPopup('supplement')
+      } else {
+        const next = await api<Plan>(path + '/accept', 'POST', { version: plan.version, preview })
+        showPlan(next)
+        setVersion(v => v + 1)
+        setPopup('compare')
+        void refresh()
+      }
+    } catch (e) {
+      if ((e as ApiError).status === 409) {
+        setPopup(undefined)
+        setPreview(undefined)
+      }
+      setError(message(e))
+    } finally {
+      setBusy(false)
+    }
   }
-
-  const activeItems: ProgressItem[] = progress?.items ?? (schedule?.items ?? []).map(item => ({
-    ...item,
-    hasFeedback: false,
-    feedback: null,
-    taskCompleted: false,
-  }))
-  const taskFor = (item: ProgressItem): TaskProgress | undefined =>
-    progress?.tasks.find(task => task.taskId === item.taskId && task.assignmentId === item.assignmentId)
-
+  const err = error && (
+    <p className="error" role="alert">
+      {error}{' '}
+      <button
+        onClick={() => {
+          close()
+          setVersion((v) => v + 1)
+        }}
+      >
+        刷新
+      </button>
+    </p>
+  )
+  function detail(a: Assignment) {
+    setPopup(a)
+    setPicked(a.id)
+  }
+  const select = (item: Block) => {
+    setMove(local(item.start))
+    setNotice('')
+    setError('')
+    setPopup(item)
+  }
   return (
-    <>
+    <main>
       <div className="heading">
-        <h1>排期与学习进度</h1>
-        <span className="week-caption">按周排期 · 已生效后可记录学习进度</span>
-      </div>
-      {error && <p className="error" role="alert">{error}</p>}
-      {notice && <p className="notice success-note" role="status">{notice}</p>}
-
-      <section className="schedule-panel">
-        <div className="schedule-head">
-          <h2><Calendar />排期周</h2>
-          <div className="week-picker">
-            <label htmlFor="schedule-week">选择所在周（自动取周一）</label>
-            <input id="schedule-week" type="date" value={week}
-              onChange={event => {
-                if (event.target.value) setWeek(mondayOf(event.target.value))
-              }} />
-            <small>{week}（周一）至 {addDays(week, 6)}（周日）</small>
-          </div>
-          <button type="button" className="icon-button" aria-label="刷新本周排期"
-            title="刷新本周排期" onClick={() => void refreshCurrent().catch(caught => setError(messageOf(caught)))}>
-            <RefreshCw />
-          </button>
+        <div className="title">
+          <h1>周计划</h1>
+          {plan && (
+            <span className={'pill ' + (active ? 'live' : 'draft')}>
+              {active ? '已生效' : '草稿'} · V{plan.version}
+            </span>
+          )}
         </div>
-
-        {loading ? <p className="empty">正在读取本周排期…</p> : schedule ? (
-          <>
-            <div className="schedule-status">
-              <span className={'status-pill ' + (schedule.status === 'ACTIVE' ? 'active' : 'draft')}>
-                {schedule.status === 'ACTIVE' ? '已生效' : '草稿'}
-              </span>
-              <span>版本 {schedule.version}</span>
-              <span>共 {schedule.items.length} 个时间块</span>
-              <span>已排 {formatMinutes(schedule.summary.scheduledMinutes)}</span>
-              {schedule.summary.unscheduledMinutes > 0 && (
-                <span>未排 {formatMinutes(schedule.summary.unscheduledMinutes)}</span>
-              )}
-              {schedule.summary.highRiskCount > 0 && (
-                <span className="risk-text"><AlertTriangle size={14} />高风险 {schedule.summary.highRiskCount} 项</span>
-              )}
-              {schedule.status === 'ACTIVE' && progress && (
-                <span>进度版本 {progress.progressVersion}</span>
-              )}
-            </div>
-
-            {schedule.status === 'DRAFT' && (
-              <div className="draft-banner">
-                <div>
-                  <strong>这是草稿，尚未生效。</strong>
-                  <p>可以先核对时间块；接受排期后，草稿才变成已生效的正式排期，之后才能记录学习进度。</p>
-                </div>
-                <button type="button" className="primary" disabled={busy === 'accept'} onClick={() => void accept()}>
-                  <Check />{busy === 'accept' ? '接受中…' : '接受排期'}
+        <div className="buttons">
+          <button className="outline" onClick={() => go('import')}>
+            <Plus />
+            导入作业
+          </button>
+          {active ? (
+            <>
+              <button className="outline" onClick={() => go('reminders')}>
+                <Bell />
+                查看提醒
+              </button>
+              {incompleteEstimates.length > 0 && (
+                <button className="primary" disabled={busy || !progressReady} onClick={() => openRecovery()}>
+                  <RotateCw />
+                  未完成重排
                 </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                className={plan ? 'outline' : 'primary'}
+                disabled={busy || (!plan && !assignments.length) || days[6] < today}
+                onClick={() => void execute('plan')}
+              >
+                {plan ? <RotateCw /> : <Sparkles />}
+                {plan ? '重新排期' : '生成排期'}
+              </button>
+              {plan && (
+                <button
+                  className="primary"
+                  disabled={busy || !!changed || stale || !plan.estimates.length || days[6] < today}
+                  onClick={() => setPopup('accept')}
+                >
+                  <Check />
+                  {items.length || !plan.estimates.length ? '接受计划' : '仅启用截止提醒'}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+      {!popup && err}
+      {!popup && notice && <p className="notice success-note" role="status">{notice}</p>}
+      {progressError && (
+        <p className="error" role="alert">
+          学习进度读取失败：{progressError}{' '}
+          <button onClick={() => setVersion(v => v + 1)}>重试</button>
+        </p>
+      )}
+      {(changed || stale) && (
+        <p className="banner">
+          <CircleAlert />
+          {changed && '课表已更新。'}
+          {context?.expiredBlocks && '草稿中已有时间块结束。'}
+          {pending.length ? '有 ' + pending.length + ' 份新作业，共 ' + pendingMinutes + ' 分钟。'
+            : context?.stale && '截止时间或其他周已排工时发生变化。'}请点击「重新排期」同步后再接受。
+        </p>
+      )}
+      {active && pending.length > 0 && (
+        <div className="banner extraWork">
+          <CircleAlert />
+          <span>有 {pending.length} 份新作业待补排，共 {pendingMinutes} 分钟。原有时间块保持不变。</span>
+          <button className="primary" disabled={busy} onClick={() => void supplement(false)}>预览补排</button>
+        </div>
+      )}
+      <div className="workspace">
+        <section className="calendar">
+          <div className="calTop">
+            <div className="buttons">
+              <button
+                className="arrow"
+                aria-label="上一周"
+                disabled={busy}
+                onClick={() => changeWeek(addDay(week, -7))}
+              >
+                <ChevronLeft />
+              </button>
+              <b>
+                {week.slice(0, 4)}年{dateLabel(week)} –{' '}
+                {days[6].slice(0, 4) !== week.slice(0, 4) ? days[6].slice(0, 4) + '年' : ''}
+                {dateLabel(days[6])}
+              </b>
+              <button
+                className="arrow"
+                aria-label="下一周"
+                disabled={busy}
+                onClick={() => changeWeek(addDay(week, 7))}
+              >
+                <ChevronRight />
+              </button>
+              <button
+                className="today"
+                disabled={busy || week === monday()}
+                onClick={() => changeWeek(monday())}
+              >
+                本周
+              </button>
+            </div>
+            <div className="legend">
+              <span>课程</span>
+              <span>作业</span>
+              <span>截止</span>
+            </div>
+          </div>
+          {!plan && !busy && (
+            <div className="setup">
+              <CalendarDays />
+              {days[6] < today
+                ? '已过排期周，请切换到本周或未来一周。'
+                : assignments.length
+                  ? '本周还没有计划。确认课表和自习时段后，点击「生成排期」。'
+                  : confirmed.length
+                    ? '本周没有待排工时。已过截止或在其他周排满的作业不会重复安排。'
+                    : '先导入并确认一份作业，即可按课表生成周计划。'}
+              <button onClick={() => go(assignments.length ? 'classes' : 'import')}>
+                {assignments.length ? '编辑课表' : '去导入'}
+                <ArrowRight />
+              </button>
+            </div>
+          )}
+          <div className="calScroll">
+            <div className="weekGrid">
+              <div className="axis">
+                <div className="dayHead">时间</div>
+                <div className="due">截止</div>
+                {Array.from({ length: last - first }, (_, i) => (
+                  <div className="hour" key={i}>
+                    {String(i + first).padStart(2, '0')}:00
+                  </div>
+                ))}
               </div>
-            )}
-
-            {schedule.status === 'ACTIVE' && progress && (
-              <div className="task-section">
-                <h3>任务学习情况</h3>
-                <p className="section-note">
-                  累计实际按所有已生效排期的学习反馈相加；剩余工时取最近一次学习反馈。已完成的任务不再提供重排入口。
-                </p>
-                <div className="task-progress-list">
-                  {progress.tasks.map(task => (
-                    <div className="task-progress-row" key={task.assignmentId + task.taskId}>
-                      <div>
-                        <strong>{task.course} · {task.title}</strong>
-                        <small>
-                          计划 {formatMinutes(task.estimateMin)} · 累计实际 {formatMinutes(task.actualMinutes)} ·
-                          剩余 {formatMinutes(task.remainingMinutes)}
-                        </small>
-                      </div>
-                      <span className={'status-pill ' + task.status}>{statusText[task.status]}</span>
-                      {task.completed ? (
-                        <span className="replan-hint">已完成，不再重排</span>
-                      ) : task.hasFeedback ? (
-                        <button type="button" className="small-button" onClick={() => setRecoveryTask(task)}>
-                          <RotateCcw />预览重排
+              {days.map((d, i) => {
+                const entries = due.filter((a) => day(a.dueAt) === d)
+                return (
+                  <div
+                    key={d}
+                    className={'day ' + (i > 4 ? 'weekend ' : '') + (d === today ? 'current' : '')}
+                  >
+                    <div className="dayHead">
+                      {weekNames[i]} <b>{Number(d.slice(-2))}</b>
+                    </div>
+                    <div className="due">
+                      {entries.length > 0 && (
+                        <button
+                          onClick={() => {
+                            if (entries.length === 1) return detail(entries[0])
+                            setDeadlines(entries)
+                            setPopup('deadlines')
+                          }}
+                          title={entries.map((a) => a.title).join('、')}
+                        >
+                          <Flag />
+                          {time(entries[0].dueAt)}
+                          {entries.length > 1 ? ' +' + (entries.length - 1) : ''}
                         </button>
-                      ) : (
-                        <span className="replan-hint">先记录学习进度，再按剩余工时重排</span>
                       )}
                     </div>
-                  ))}
+                    <div
+                      className="lane"
+                      style={{ height: 'calc(' + (last - first) + ' * var(--hour))' }}
+                    >
+                      {showStudy &&
+                        profile.study
+                          .filter((c) => c.day === i)
+                          .map((c) => (
+                            <div
+                              key={c.start}
+                              className="study"
+                              style={position(c.start, c.end, first)}
+                            />
+                          ))}
+                      {profile.classes
+                        .filter((c) => c.day === i)
+                        .map((c) => (
+                          <button
+                            className={'event course ' + hue(c.name!)}
+                            key={c.start}
+                            onClick={() => go('classes')}
+                            title={c.name + ' ' + c.start + '–' + c.end}
+                            style={position(c.start, c.end, first)}
+                          >
+                            <b>{c.name}</b>
+                            <small>
+                              {c.start}–{c.end}
+                            </small>
+                          </button>
+                        ))}
+                      {items
+                        .filter((b) => day(b.start) === d)
+                        .map((b) => (
+                          <button
+                            key={b.id}
+                            data-change={changes.get(b.id)}
+                            className={
+                              'event work ' +
+                              (picked === b.assignmentId ? 'picked ' : '') +
+                              (b.minutes < 45 ? 'short' : '')
+                            }
+                            style={position(time(b.start), time(b.end), first)}
+                            title={b.title + ' ' + time(b.start) + '–' + time(b.end) +
+                              (changes.has(b.id) ? ' · ' + changeLabels[changes.get(b.id)!] : '')}
+                            onClick={() => select(b)}
+                          >
+                            <b>
+                              {b.locked && <LockKeyhole />}
+                              {b.title.split(' · ')[0]}
+                            </b>
+                            <small>
+                              {time(b.start)}–{time(b.end)}
+                            </small>
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+          <div className="calFoot">
+            <label>
+              <input type="checkbox" checked={showStudy} onChange={(e) => setStudy(e.target.checked)} />
+              显示自习时段
+            </label>
+            <span>北京时间 · 周一至周日</span>
+            <button onClick={() => go('classes')}>
+              <GraduationCap />
+              编辑课表
+            </button>
+          </div>
+        </section>
+        <aside>
+          <section className="overview">
+            <img src="/books.svg" alt="" />
+            <h2>排期概览</h2>
+            <div className="big">
+              {Math.floor(allocated / 60)}
+              <small>小时</small>
+              {allocated % 60}
+              <small>分钟</small>
+            </div>
+            <div className="meters">
+              <span>已排入 {items.length} 个时间块</span>
+              <b>{pct}%</b>
+            </div>
+            <progress max="100" value={pct} aria-label="已排工时比例" />
+            <div className="notes">
+              <span>
+                <BookOpen />
+                每周 {profile.classes.length} 节课
+              </span>
+              <span>
+                <Clock3 />
+                {Math.round((plan?.preferences.bufferRatio ?? 0.2) * 100)}% 缓冲
+              </span>
+            </div>
+            {plan?.comparison && <CompareButton plan={plan} open={() => setPopup('compare')} />}
+          </section>
+          {active && plan && (
+            <section className="stack progress-stack">
+              <h2>学习进度</h2>
+              <p className="muted">累计实际按所有已生效排期相加；剩余工时取最近一次反馈。</p>
+              {!progressReady && !progressError && <p className="muted">正在读取学习进度…</p>}
+              {progressReady && progress.tasks.map(t => (
+                <div className="progress-task-row" key={t.assignmentId + '\0' + t.taskId}>
+                  <div>
+                    <b>{t.title.split(' · ')[0]}</b>
+                    <small>
+                      {statusText[t.hasFeedback ? t.status : 'unrecorded']} · 累计实际 {formatMinutes(t.actualMinutes)} ·
+                      剩余 {formatMinutes(t.remainingMinutes)}
+                      {t.recordedAt && ' · 记录于 ' + formatBeijingDateTime(t.recordedAt)}
+                    </small>
+                  </div>
+                  {t.hasFeedback && !t.completed && (
+                    <button className="outline" disabled={busy} onClick={() => openRecovery(t.taskId, t.remainingMinutes)}>
+                      预览重排
+                    </button>
+                  )}
+                  {t.completed && <span className="pill done-pill">已完成</span>}
                 </div>
-              </div>
-            )}
-
-            <div className="item-section">
-              <h3>{schedule.status === 'ACTIVE' ? '时间块进度' : '时间块'}</h3>
-              {!activeItems.length && <p className="empty">本周没有可排入的时间块，可调整可用时间后重试。</p>}
-              <div className="schedule-items">
-                {activeItems.map(item => {
-                  const task = taskFor(item)
-                  const started = new Date(item.start).getTime() <= Date.now()
+              ))}
+              {progressReady && !progress.tasks.length && <p className="muted">本周暂无任务进度。</p>}
+            </section>
+          )}
+          {!!missing && (
+            <section className="warning">
+              <h2>
+                <CircleAlert />
+                尚缺 {duration(missing)}
+              </h2>
+              {gaps.map((g) => (
+                <details key={g.taskId}>
+                  <summary>
+                    {g.title.split(' · ')[0]} · {g.remainingMinutes} 分钟
+                  </summary>
+                  <p>{active ? when(g.dueAt) + ' 截止' : plan?.risks.find((r) => r.taskId === g.taskId)?.message}</p>
+                  <p>{g.suggestions[2]?.detail}</p>
+                </details>
+              ))}
+              {!active && <button onClick={() => go('classes')}>
+                增加自习时段 <ArrowRight />
+              </button>}
+            </section>
+          )}
+          <section className="stack">
+            <h2>
+              作业清单 <span className="count">{assignments.length}</span>
+            </h2>
+            {reserved > 0 && <p className="muted">其他周已排入 {reserved} 分钟，本周已扣除。</p>}
+            {!assignments.length && !busy && <p className="muted">本周没有待排作业。</p>}
+            {assignments.map((a) => {
+              const minutes = items
+                .filter((b) => b.assignmentId === a.id)
+                .reduce((m, b) => m + b.minutes, 0)
+              return (
+                <button
+                  key={a.id}
+                  className="assignment"
+                  onClick={() => detail(a)}
+                  onMouseEnter={() => setPicked(a.id)}
+                  onMouseLeave={() => setPicked('')}
+                >
+                  <span className={'file ' + hue(a.course)}>
+                    <FileText />
+                  </span>
+                  <div>
+                    <b>{a.title}</b>
+                    <small>
+                      {plan && !covered.has(a.id) ? '待排入' : a.course} · {when(a.dueAt)} 截止
+                    </small>
+                  </div>
+                  {minutes > 0 && !gaps.some((g) => g.assignmentId === a.id) ? (
+                    <CheckCircle2 className="checked" />
+                  ) : (
+                    <ChevronRight />
+                  )}
+                </button>
+              )
+            })}
+            <button className="add" onClick={() => go('import')}>
+              <Plus />
+              导入新作业
+            </button>
+          </section>
+          {active && (
+            <button
+              className="outline"
+              onClick={() => {
+                void refresh()
+                go('reminders')
+              }}
+            >
+              <Bell />
+              管理提醒
+              <ArrowRight />
+            </button>
+          )}
+        </aside>
+      </div>
+      {progressFor && active && plan && progressReady && (() => {
+        const item = progress.items.find(row => row.id === progressFor.id)
+        if (!item) return null
+        const task = progress.tasks.find(row => row.taskId === item.taskId)
+        return (
+          <ProgressDialog
+            scheduleId={plan.id}
+            item={item as ProgressItem}
+            task={task}
+            progress={progress}
+            onClose={() => setProgressFor(undefined)}
+            onSaved={updated => {
+              setProgress(updated)
+              setNotice('学习进度已保存，后面的时间块也会使用最新累计结果。')
+              setProgressFor(undefined)
+            }}
+            onRefresh={async () => {
+              setVersion(v => v + 1)
+              setProgress(await scheduleApi.progress(plan.id))
+            }}
+          />
+        )
+      })()}
+      {popup === 'recover' && plan && progressReady && (
+        <RecoveryDialog plan={plan} assignments={confirmed} initial={recovery}
+          progressVersion={progress.progressVersion}
+          completedTaskIds={completedTaskIds}
+          close={close}
+          reload={() => { close(); setVersion(v => v + 1) }}
+          accepted={next => {
+            showPlan(next)
+            setVersion(v => v + 1)
+            setPopup('compare')
+            void refresh()
+          }} />
+      )}
+      {popup === 'deadlines' && (
+        <Modal title="当天截止的作业" close={close}>
+          {deadlines.map(a => <button className="case" key={a.id} onClick={() => detail(a)}>
+            <Flag />{time(a.dueAt)} · {a.title}<ChevronRight />
+          </button>)}
+        </Modal>
+      )}
+      {popup === 'compare' && plan?.comparison && (
+        <Modal title={'版本对比 · V' + plan.comparison.version + ' → V' + plan.version} close={close}>
+          <Comparison plan={plan} select={select} />
+        </Modal>
+      )}
+      {popup === 'supplement' && preview && (
+        <Modal title={'补排预览 · ' + preview.assignmentIds.length + ' 份新作业'} close={close}>
+          <SupplementDetails preview={preview} />
+          {err}
+          <div className="actions">
+            <button disabled={busy} onClick={close}>取消</button>
+            {preview.gaps.length > 0 && <button className="outline" disabled={busy} onClick={() => go('classes')}>调整自习时段</button>}
+            <button className="primary" disabled={busy} onClick={() => void supplement(true)}>
+              {preview.items.length ? '确认补排' : '仅启用截止提醒'}
+            </button>
+          </div>
+        </Modal>
+      )}
+      {popup === 'accept' && (
+        <Modal title="接受这份周计划？" close={close}>
+          <p>
+            {items.length ? '将固定 ' + dateLabel(week) + ' 起的 ' + items.length + ' 个作业时间块。'
+              : '本周暂无可排入的时间块，仅启用作业截止提醒。'}
+            生效后保留已有时间块，仍可补排新作业，或为未完成任务追加时间。
+          </p>
+          {missing > 0 && <p className="banner">仍有 {duration(missing)} 未排入。</p>}
+          {err}
+          <div className="actions">
+            <button onClick={close}>再检查一下</button>
+            <button disabled={busy} className="primary" onClick={() => void execute('accept')}>
+              确认接受
+            </button>
+          </div>
+        </Modal>
+      )}
+      {popup === 'done' && (
+        <Modal title="周计划已生效" close={close}>
+          <p>可在提醒中心查看截止提醒和任务开始提醒。生成记录可能需要几秒钟。</p>
+          <div className="actions">
+            <button onClick={close}>留在周计划</button>
+            <button className="primary" onClick={() => go('reminders')}>
+              查看提醒
+              <ArrowRight />
+            </button>
+          </div>
+        </Modal>
+      )}
+      {popup &&
+        typeof popup === 'object' &&
+        ('taskId' in popup ? (
+          <Modal title={popup.title} close={close}>
+            <p className="muted">
+              {popup.course} · {when(popup.start)}–{time(popup.end)} · {duration(popup.minutes)}
+            </p>
+            {plan && <DecisionPanel plan={plan} block={popup} />}
+            {active && (
+              <div className="block-progress">
+                {!progressReady && !progressError && <p className="muted">正在读取学习进度…</p>}
+                {progressReady && (() => {
+                  const progressItem = progress.items.find(item => item.id === popup.id)
+                  const taskDone = completedTaskIds.includes(popup.taskId)
+                  const started = Date.parse(popup.start) <= Date.now()
                   return (
-                    <article className="schedule-item" key={item.id}>
-                      <div className="item-top">
-                        <div>
-                          <strong>{item.course} · {item.title}</strong>
-                          <span className="item-time">
-                            <Clock size={14} />
-                            {formatBeijingDay(item.start)} {formatBeijingTime(item.start)}–{formatBeijingTime(item.end)}
-                          </span>
-                        </div>
-                        <span className="item-minutes">{formatMinutes(item.minutes)}</span>
-                      </div>
-                      <p className="item-reason">{item.reason}</p>
-                      {schedule.status === 'ACTIVE' && (
-                        <div className="item-progress">
-                          {item.feedback ? (
-                            <span>
-                              本块反馈：{statusText[item.feedback.status]} · 累计投入 {formatMinutes(item.feedback.actualMinutes)} ·
-                              剩余 {formatMinutes(item.feedback.remainingMinutes)} · 记录于 {formatBeijingDateTime(item.feedback.recordedAt)}
-                            </span>
-                          ) : (
-                            <span>本块：未反馈{task?.hasFeedback ? '（任务剩余以上方最近反馈为准）' : ''}</span>
-                          )}
-                          {item.taskCompleted && <em>任务已完成</em>}
-                          {item.taskCompleted && task && (
-                            <small>任务累计实际 {formatMinutes(task.actualMinutes)}</small>
-                          )}
-                          <button type="button" className="small-button" disabled={!started || !!busy}
-                            onClick={() => setProgressTarget(item)}>
-                            <Clock />{!started ? '尚未开始' : item.hasFeedback ? '修改进度' : '记录学习进度'}
+                    <>
+                      <h3>学习进度</h3>
+                      {progressItem?.feedback ? (
+                        <p className="muted">
+                          本块反馈：{statusText[progressItem.feedback.status]} ·
+                          累计投入 {formatMinutes(progressItem.feedback.actualMinutes)} ·
+                          剩余 {formatMinutes(progressItem.feedback.remainingMinutes)} ·
+                          记录于 {formatBeijingDateTime(progressItem.feedback.recordedAt)}
+                          {progressItem.feedback.effective ? '' : '（该任务已有更新的时间块反馈）'}
+                        </p>
+                      ) : <p className="muted">本块：未反馈。任务剩余工时以上方最近一次反馈为准。</p>}
+                      {notice && <p className="notice success-note" role="status">{notice}</p>}
+                      {!started && <p className="muted">时间块尚未开始，暂时不能记录学习结果。</p>}
+                      {progressItem && started && (
+                        <div className="actions">
+                          <button className="primary" disabled={busy} onClick={() => setProgressFor(popup)}>
+                            <Clock3 />{progressItem.feedback ? '修改进度' : '记录进度'}
                           </button>
                         </div>
                       )}
-                      {item.locked && <span className="lock-note">已锁定</span>}
-                    </article>
+                      {taskDone ? (
+                        <p className="notice">这个任务已标记完成，不再提供重排入口；如需纠正，请仍通过本块修改进度。</p>
+                      ) : (
+                        <div className="actions">
+                          <button className="primary" disabled={busy} onClick={() => openRecovery(popup.taskId)}>
+                            <RotateCw />还没完成，重新安排
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )
-                })}
-              </div>
-            </div>
-
-            {schedule.gaps.length > 0 && (
-              <div className="gaps-section">
-                <h3><AlertTriangle size={17} />未排入的任务</h3>
-                {schedule.gaps.map(gap => (
-                  <p key={gap.taskId} className="gap-row">
-                    <strong>{gap.course} · {gap.title}</strong>：还需 {formatMinutes(gap.remainingMinutes)}，
-                    截止 {formatBeijingDateTime(gap.dueAt)}
-                  </p>
-                ))}
+                })()}
               </div>
             )}
-
-            {schedule.status === 'DRAFT' && (
-              <p className="section-note">
-                接受只会把排期状态改为“已生效”并生成“排期已生效”记录，不会自动改日历。
-              </p>
-            )}
-          </>
-        ) : (
-          <>
-            {!assignments.length && (
-              <p className="notice">
-                还没有已确认的作业。请先
-                <button type="button" className="link-button" onClick={onGoImport}>去导入作业</button>
-                确认作业。
-              </p>
-            )}
-            <div className="availability-section">
-              <h3>可用时间</h3>
-              <p className="section-note">
-                一次只排这一周，按北京时间处理。排期只会读取已经确认的作业；系统按规则拆分任务和估算时间。
-              </p>
-              <div className="availability-head">
-                <span>星期</span><span>开始</span><span /><span>结束</span><span />
-              </div>
-              {rows.map(row => (
-                <div className="availability-row" key={row.key}>
-                  <select aria-label="星期" value={row.day}
-                    onChange={event => setRows(current => current.map(item =>
-                      item.key === row.key ? { ...item, day: Number(event.target.value) } : item))}>
-                    {days.map((day, index) => <option key={day} value={index + 1}>{day}</option>)}
-                  </select>
-                  <input type="time" aria-label="开始时间" value={row.start}
-                    onChange={event => setRows(current => current.map(item =>
-                      item.key === row.key ? { ...item, start: event.target.value } : item))} />
-                  <span>至</span>
-                  <input type="time" aria-label="结束时间" value={row.end}
-                    onChange={event => setRows(current => current.map(item =>
-                      item.key === row.key ? { ...item, end: event.target.value } : item))} />
-                  <button type="button" aria-label="删除这段可用时间"
-                    onClick={() => setRows(current => current.filter(item => item.key !== row.key))}>
-                    <Trash2 />
-                  </button>
+            {profile.classes
+              .filter((c) => days[c.day] === day(popup.start) && c.end === time(popup.start))
+              .map((c) => (
+                <div key={c.start} className="clashHint">
+                  已避开「{c.name}」{c.start}–{c.end}，下课后开始。
+                  {!active && (
+                    <button
+                      onClick={() => {
+                        setMove(days[c.day] + 'T' + c.start)
+                        setError('')
+                      }}
+                    >
+                      填入上课时间验证冲突
+                    </button>
+                  )}
                 </div>
               ))}
-              <button type="button" className="small-button add-slot"
-                onClick={() => setRows(current => [...current, { key: ++rowSeed, day: 1, start: '19:00', end: '21:00' }])}>
-                <Plus />添加可用时间
-              </button>
-            </div>
-            <div className="actions">
-              <button type="button" className="primary" disabled={!!busy || !assignments.length}
-                onClick={() => void generate()}>
-                {busy === 'generate' ? '生成中…' : '生成排期草稿'}
-              </button>
-            </div>
-          </>
-        )}
-      </section>
-
-      {progressTarget && schedule && progress && (
-        <ProgressDialog
-          scheduleId={schedule.id}
-          item={progressTarget}
-          task={taskFor(progressTarget)}
-          progress={progress}
-          onClose={() => setProgressTarget(null)}
-          onSaved={updated => setProgress(updated)}
-          onRefresh={refreshCurrent}
-        />
-      )}
-      {recoveryTask && schedule && progress && (
-        <RecoveryDialog
-          schedule={schedule}
-          task={recoveryTask}
-          progress={progress}
-          onClose={() => setRecoveryTask(null)}
-          onConfirmed={recovered}
-          onRefresh={refreshCurrent}
-        />
-      )}
-    </>
+            {err}
+            {!active && (
+              <>
+                <label>
+                  移动至（北京时间）
+                  <input type="datetime-local" value={move} onChange={(e) => setMove(e.target.value)} />
+                </label>
+                <p className="muted">手动移动会自动锁定。移出后工时回到缺口，重新排期时可再次安排。</p>
+                <div className="actions">
+                  <button
+                    className="danger"
+                    disabled={busy}
+                    onClick={() => void execute('edit', { type: 'remove', itemId: popup.id })}
+                  >
+                    <Trash2 />
+                    移出
+                  </button>
+                  <button
+                    className="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void execute('edit', { type: popup.locked ? 'unlock' : 'lock', itemId: popup.id })
+                    }
+                  >
+                    {popup.locked ? <Unlock /> : <LockKeyhole />}
+                    {popup.locked ? '解锁' : '锁定'}
+                  </button>
+                  <button
+                    className="primary"
+                    disabled={busy || !move || move === local(popup.start)}
+                    onClick={() => void execute('edit', { type: 'move', itemId: popup.id, start: move })}
+                  >
+                    移动时间块
+                  </button>
+                </div>
+              </>
+            )}
+          </Modal>
+        ) : (
+          <Modal
+            title={popup.title}
+            close={() => {
+              setPicked('')
+              close()
+            }}
+          >
+            <p className="muted">
+              {popup.course} · {when(popup.dueAt)} 截止
+            </p>
+            <p className="reason">
+              {popup.deliverable} {popup.constraints}
+            </p>
+            {workload.has(popup.id) && (
+              <p className="muted">
+                其他周已安排 {workload.get(popup.id)?.reservedMinutes} 分钟 · 本周需求 {workload.get(popup.id)?.minutes} 分钟（含已排入）
+              </p>
+            )}
+            {plan?.estimates
+              .filter((e) => e.assignmentId === popup.id)
+              .map((e) => (
+                <details key={e.taskId}>
+                  <summary>
+                    {e.title} · {e.estimateMin} 分钟
+                  </summary>
+                  {e.basis}
+                </details>
+              ))}
+            {items
+              .filter((b) => b.assignmentId === popup.id)
+              .map((b) => (
+                <button className="case" key={b.id} onClick={() => select(b)}>
+                  <Clock3 />
+                  {when(b.start)}–{time(b.end)} <ChevronRight />
+                </button>
+              ))}
+          </Modal>
+        ))}
+    </main>
   )
 }

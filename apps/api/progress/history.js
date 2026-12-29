@@ -50,6 +50,45 @@ function baselineMinutes(task) {
  * 完成状态在实际投入的所有生效周之间统一判断：取时间块结束时间最晚的
  * 学习结果，不能因为某一周较早的记录是 done，就忽略之后周次的未完成记录。
  */
+export async function isTaskCompleted(db, owner, assignmentId, taskId) {
+  if (!isUuid(owner) || !assignmentId || !taskId) return false
+  const scheduleResult = await db.query(
+    `SELECT * FROM schedules WHERE owner_id = $1 AND status = 'ACTIVE' ORDER BY week`,
+    [owner],
+  )
+  if (scheduleResult.rows.length === 0) return false
+  const activeIds = new Set(scheduleResult.rows.map(row => String(row.id)))
+  const itemsByBlock = new Map()
+  for (const raw of scheduleResult.rows) {
+    const record = rowToRecord(raw)
+    const current = asObject(record.current, { items: [] })
+    const history = asObject(record.history, [])
+    for (const snapshot of [current, ...history]) {
+      for (const item of snapshot?.items ?? []) {
+        itemsByBlock.set(blockKey(record.id, item.id), item)
+      }
+    }
+  }
+  const progressResult = await db.query(
+    `SELECT * FROM task_progress
+     WHERE owner_id = $1 AND assignment_id = $2 AND task_id = $3`,
+    [owner, assignmentId, taskId],
+  )
+  const rows = progressResult.rows.map(rowToProgress).filter(row => activeIds.has(row.scheduleId))
+  if (rows.length === 0) return false
+  const latest = rows.sort((a, b) => {
+    const aItem = itemsByBlock.get(blockKey(a.scheduleId, a.itemId))
+    const bItem = itemsByBlock.get(blockKey(b.scheduleId, b.itemId))
+    return (
+      itemEndMs(aItem) - itemEndMs(bItem) ||
+      String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')) ||
+      String(a.scheduleId ?? '').localeCompare(String(b.scheduleId ?? '')) ||
+      String(a.itemId).localeCompare(String(b.itemId))
+    )
+  }).at(-1)
+  return latest?.status === 'done'
+}
+
 export async function listCompletedTasks(db, owner) {
   if (!isUuid(owner)) return []
   const scheduleResult = await db.query(

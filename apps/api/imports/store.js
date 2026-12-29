@@ -42,6 +42,12 @@ export async function createImportStore(database) {
         WHERE owner_id=$1 ORDER BY due_at, id`, [owner])
       return rows
     },
+    async listForPlanning(owner, tx = database) {
+      const { rows } = await tx.query(`SELECT id, course, title, due_at AS "dueAt",
+        deliverable, constraints, status FROM assignments
+        WHERE owner_id=$1 AND status='confirmed' ORDER BY due_at, id`, [owner])
+      return rows
+    },
     async confirm(owner, id, fields) {
       const { rows: sessions } = await database.query(`SELECT candidates FROM import_sessions
         WHERE owner_id=$1 AND id=$2 AND expires_at > now()`, [owner, id])
@@ -56,8 +62,11 @@ export async function createImportStore(database) {
         if (changed && candidate) corrections[name] = { before: candidate.value, after: value }
       }
 
-      // The conditional update serializes confirmation and cancellation. Both writes roll back together.
-      const { rows } = await database.query(`
+      // 与接受计划共用用户课表行锁。若导入先提交，接受必须看到新增作业。
+      const { rows } = await database.transaction(async tx => {
+        await tx.query('INSERT INTO timetables(owner_id) VALUES($1) ON CONFLICT DO NOTHING', [owner])
+        await tx.query('SELECT owner_id FROM timetables WHERE owner_id=$1 FOR UPDATE', [owner])
+        return tx.query(`
         WITH claimed AS (
           UPDATE import_sessions SET confirmed=true
           WHERE owner_id=$1 AND id=$2 AND NOT confirmed AND expires_at > now()
@@ -68,6 +77,7 @@ export async function createImportStore(database) {
         SELECT $1, $2, source, $3, $4, $5, $6, $7, $8, $9 FROM claimed
         RETURNING ${projection}`, [owner, id, fields.course, fields.title, fields.deadline_at + ':00+08:00',
         fields.deliverable, fields.constraints, JSON.stringify(parsed), JSON.stringify(corrections)])
+      })
       if (rows.length) return { assignment: rows[0], created: true }
       const prior = await database.query(`SELECT ${projection} FROM assignments WHERE owner_id=$1 AND session_id=$2`, [owner, id])
       if (!prior.rows.length) return null

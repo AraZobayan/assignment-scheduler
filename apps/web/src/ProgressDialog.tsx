@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertTriangle, Check, Clock, RefreshCw, X } from 'lucide-react'
-import { ApiError } from './http'
+import type { ApiError } from './api'
 import { scheduleApi, type ProgressItem, type ProgressSummary, type TaskProgress } from './scheduleApi'
 import { formatBeijingDateTime, formatBeijingTime, formatMinutes, statusText } from './scheduleFormat'
 
@@ -106,12 +106,13 @@ export function ProgressDialog({ scheduleId, item, task, progress, onClose, onSa
       onSaved(updated)
       onClose()
     } catch (caught) {
-      if (caught instanceof ApiError && caught.code === 'COMPLETION_CONFIRMATION_REQUIRED') {
+      const apiError = caught as ApiError
+      if (apiError.code === 'COMPLETION_CONFIRMATION_REQUIRED') {
         setCompletionRequired(true)
         setCompletionConfirmed(false)
         setError('该任务之前已标记完成。修改会重开任务，请勾选确认后再提交。')
-      } else if (caught instanceof ApiError && caught.code && conflictCodes.has(caught.code)) {
-        setConflict(caught.message)
+      } else if (apiError.code && conflictCodes.has(apiError.code)) {
+        setConflict(apiError.message)
       } else {
         setError(caught instanceof Error ? caught.message : '保存失败，请重试。')
       }

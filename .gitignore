@@ -8,3 +8,4 @@ dist/
 __pycache__/
 .npm-cache/
 .review/
+eval/results.jsonl.partial

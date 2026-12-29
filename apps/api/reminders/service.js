@@ -116,11 +116,18 @@ function terminalPriority(row, candidateKey) {
 }
 
 export class ReminderService {
-  constructor({ database, now = () => new Date(), idFactory = () => randomUUID() } = {}) {
+  constructor({ database, now = () => new Date(), idFactory = () => randomUUID(), personalMail = false } = {}) {
     if (!database) throw new TypeError('ReminderService 需要 database')
     this.database = database
     this.now = now
     this.idFactory = idFactory
+    this.personalMail = personalMail
+  }
+
+  initialSettings() {
+    const settings = defaultReminderSettings()
+    if (this.personalMail) settings.channels = ['in_app']
+    return settings
   }
 
   dateNow(value) {
@@ -133,7 +140,7 @@ export class ReminderService {
       `INSERT INTO reminder_settings (owner_id, settings, version, updated_at)
        VALUES ($1, $2, 1, $3)
        ON CONFLICT (owner_id) DO NOTHING`,
-      [owner, JSON.stringify(defaultReminderSettings()), nowIso],
+      [owner, JSON.stringify(this.initialSettings()), nowIso],
     )
     // 串行化同一用户的规则更新与提醒扫描。PostgreSQL 下若扫描已读取旧规则，
     // 设置更新会等待其提交后再对账；更新先取得行锁时扫描会读到最新规则，避免
@@ -151,7 +158,7 @@ export class ReminderService {
       `INSERT INTO reminder_settings (owner_id, settings, version, updated_at)
        VALUES ($1, $2, 1, $3)
        ON CONFLICT (owner_id) DO NOTHING`,
-      [owner, JSON.stringify(defaultReminderSettings()), nowIso],
+      [owner, JSON.stringify(this.initialSettings()), nowIso],
     )
     const { rows } = await this.database.query(
       'SELECT * FROM reminder_settings WHERE owner_id = $1',
@@ -160,7 +167,7 @@ export class ReminderService {
     return settingsView(rows[0])
   }
 
-  async updateSettings(owner, patch = {}) {
+  async updateSettings(owner, patch = {}, { unlinkEmail = false } = {}) {
     const nowDate = this.dateNow()
     const nowIso = nowDate.toISOString()
     let saved
@@ -169,6 +176,17 @@ export class ReminderService {
         const current = await this.ensureSettings(tx, owner, nowIso)
         const currentSettings = normalizeReminderSettings({}, current.settings)
         const next = normalizeReminderSettings(patch, currentSettings)
+        if (unlinkEmail) {
+          // 与通道变更、待发送提醒对账一起提交。取消换绑中的验证码。
+          await tx.query(
+            `UPDATE user_profiles SET email = NULL, verified_at = NULL,
+             challenge = NULL, expires_at = NULL, failures = 0 WHERE owner_id = $1`, [owner])
+          next.channels = next.channels.filter(channel => channel !== 'email')
+        } else if (this.personalMail && patch.channels && next.channels.includes('email')) {
+          const { rows } = await tx.query(
+            'SELECT 1 FROM user_profiles WHERE owner_id = $1 AND verified_at IS NOT NULL', [owner])
+          if (!rows.length) throw new ReminderError('EMAIL_REQUIRED', '请先到个人中心验证收件邮箱。', 409)
+        }
         if (JSON.stringify(next) === JSON.stringify(currentSettings)) {
           return { ...current, changed: false }
         }

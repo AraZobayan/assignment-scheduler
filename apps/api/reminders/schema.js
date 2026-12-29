@@ -1,4 +1,20 @@
 export const REMINDER_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS user_profiles (
+    owner_id text PRIMARY KEY,
+    nickname text NOT NULL DEFAULT '同学',
+    email text,
+    verified_at timestamptz,
+    challenge text,
+    expires_at timestamptz,
+    failures integer NOT NULL DEFAULT 0,
+    CHECK ((email IS NULL) = (verified_at IS NULL))
+  );
+  CREATE TABLE IF NOT EXISTS mail_limits (
+    bucket text PRIMARY KEY,
+    expires_at timestamptz NOT NULL,
+    uses integer NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS schema_migrations (
     name text PRIMARY KEY,
     applied_at timestamptz NOT NULL DEFAULT now()

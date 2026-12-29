@@ -1,193 +1,112 @@
-import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, Check, RefreshCw, RotateCcw, X } from 'lucide-react'
-import { ApiError } from './http'
-import {
-  scheduleApi,
-  type ProgressSummary,
-  type RecoveryPreview,
-  type ScheduleView,
-  type TaskProgress,
-} from './scheduleApi'
-import { formatBeijingDateTime, formatBeijingTime, formatMinutes } from './scheduleFormat'
+import { useState } from 'react'
+import { api, type ApiError } from './api'
+import { AddedBlocks } from './PlanInsights'
+import { Modal, message, when, type Assignment, type Plan, type Preview } from './shared'
 
+type RecoveryPreview = Omit<Preview, 'assignmentIds'> & {
+  taskId: string
+  remainingMinutes: number
+  futureMinutes: number
+  extraMinutes: number
+  previousGap: number
+  demandVersion: number
+  changed: boolean
+}
 type Props = {
-  schedule: ScheduleView
-  task: TaskProgress
-  progress: ProgressSummary
-  onClose: () => void
-  onConfirmed: (updated: ScheduleView) => Promise<void>
-  onRefresh: () => Promise<void>
+  plan: Plan
+  assignments: Assignment[]
+  initial: { taskId?: string; remainingMinutes?: number }
+  progressVersion?: number
+  completedTaskIds?: string[]
+  close: () => void
+  reload: () => void
+  accepted: (plan: Plan) => void
 }
 
-const conflictCodes = new Set(['VERSION_CONFLICT', 'PROGRESS_CONFLICT'])
+export function RecoveryDialog({ plan, assignments, initial, progressVersion = 0, completedTaskIds = [], close, reload, accepted }: Props) {
+  const available = plan.estimates.filter(t => !completedTaskIds.includes(t.taskId))
+  const [taskId, setTaskId] = useState(
+    initial.taskId && available.some(t => t.taskId === initial.taskId)
+      ? initial.taskId
+      : available[0]?.taskId,
+  )
+  const [minutes, setMinutes] = useState(initial.remainingMinutes?.toString() ?? '')
+  const [preview, setPreview] = useState<RecoveryPreview>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<ApiError>()
+  const task = plan.estimates.find(t => t.taskId === taskId)
+  const assignment = assignments.find(a => a.id === task?.assignmentId)
+  const path = 'schedules/' + plan.id + '/recover'
+  const remainingMinutes = Number(minutes)
+  const valid = Number.isInteger(remainingMinutes) && remainingMinutes >= 1 && remainingMinutes <= 480
 
-export function RecoveryDialog({ schedule, task, progress, onClose, onConfirmed, onRefresh }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const currentIds = useRef(new Set(schedule.items.map(item => item.id)))
-  const [preview, setPreview] = useState<RecoveryPreview | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState('')
-  const [conflict, setConflict] = useState('')
-
-  useEffect(() => {
-    const node = dialog.current
-    if (!node) return
-    if (!node.open) node.showModal()
-    return () => {
-      if (node.open) node.close()
-    }
-  }, [])
-
-  useEffect(() => {
-    let active = true
-    setLoading(true)
-    setError('')
-    scheduleApi
-      .previewRecovery(schedule.id, {
-        scheduleVersion: progress.scheduleVersion,
-        progressVersion: progress.progressVersion,
-        taskId: task.taskId,
-        remainingMinutes: task.remainingMinutes,
-      })
-      .then(result => {
-        if (active) setPreview(result)
-      })
-      .catch(caught => {
-        if (!active) return
-        if (caught instanceof ApiError && caught.code && conflictCodes.has(caught.code)) {
-          setConflict(caught.message)
-        } else {
-          setError(caught instanceof Error ? caught.message : '预览失败，请重试。')
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
-    }
-  }, [schedule.id, task.taskId, task.remainingMinutes, progress.scheduleVersion, progress.progressVersion])
-
-  async function confirm() {
-    if (!preview) return
-    setSaving(true)
-    setError('')
-    setConflict('')
+  function reset() {
+    setPreview(undefined)
+    setError(undefined)
+  }
+  async function submit() {
+    if (!task || !valid || busy) return
+    setBusy(true)
+    setError(undefined)
+    const body = { version: plan.version, progressVersion, taskId, remainingMinutes }
     try {
-      const updated = await scheduleApi.confirmRecovery(schedule.id, {
-        scheduleVersion: preview.scheduleVersion,
-        progressVersion: preview.progressVersion,
-        taskId: task.taskId,
-        remainingMinutes: preview.remainingMinutes,
-      })
-      await onConfirmed(updated)
-      onClose()
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.code && conflictCodes.has(caught.code)) {
-        setConflict(caught.message)
+      if (preview?.changed) {
+        accepted(await api<Plan>(path + '/accept', 'POST', { ...body, preview }))
       } else {
-        setError(caught instanceof Error ? caught.message : '重排失败，请重试。')
+        setPreview(await api<RecoveryPreview>(path, 'POST', body))
       }
+    } catch (e) {
+      setPreview(undefined)
+      setError(e as ApiError)
     } finally {
-      setSaving(false)
+      setBusy(false)
     }
   }
-
-  async function refresh() {
-    setRefreshing(true)
-    setError('')
-    try {
-      await onRefresh()
-      onClose()
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '刷新失败，请重试。')
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
-  const targetItems = preview?.items.filter(item => item.taskId === task.taskId) ?? []
-
   return (
-    <dialog
-      ref={dialog}
-      className="recovery-dialog"
-      aria-label="按剩余工时重排"
-      onCancel={event => {
-        event.preventDefault()
-        if (!saving && !refreshing) onClose()
-      }}
-    >
-      <h2 className="dialog-title">
-        <span><RotateCcw size={20} />预览重排</span>
-        <button type="button" aria-label="关闭" disabled={saving || refreshing} onClick={onClose}><X /></button>
-      </h2>
-
-      <div className="progress-task">
-        <strong>{task.course} · {task.title}</strong>
-        <span>剩余总工时 {formatMinutes(task.remainingMinutes)}</span>
-      </div>
-
-      {loading && <p className="empty">正在计算重排预览…</p>}
-      {error && <p className="error" role="alert">{error}</p>}
-      {conflict && (
-        <div className="conflict-box" role="alert">
-          <p>{conflict}。当前排期或学习进度已经变化，请刷新后重新预览。</p>
-          <button type="button" onClick={() => void refresh()} disabled={refreshing || saving}>
-            <RefreshCw />{refreshing ? '刷新中…' : '刷新最新数据'}
-          </button>
-        </div>
-      )}
-
-      {preview && !loading && (
-        <>
-          <div className="progress-facts">
-            <div><span>未来已排上的时间</span><b>{formatMinutes(preview.existingFutureMinutes)}</b></div>
-            <div><span>本次需要新增安排</span><b>{formatMinutes(preview.additionalMinutes)}</b></div>
-            <div><span>重排后版本</span><b>版本 {preview.scheduleVersion + 1}</b></div>
-          </div>
-
-          <p className="notice">
-            剩余总工时是未来还需要投入的总量。系统会保留未来已排时间，只为不足部分追加时间块。
-          </p>
-
-          {preview.additionalMinutes === 0 ? (
-            <p className="success-note">未来已经排上的时间足够完成剩余工时，本次无需追加时间块。</p>
-          ) : (
-            <div className="recovery-list">
-              <h3>重排后的任务时间块</h3>
-              {targetItems.map(item => (
-                <div className="recovery-item" key={item.id}>
-                  <span>
-                    {formatBeijingDateTime(item.start)}–{formatBeijingTime(item.end)}
-                    {!currentIds.current.has(item.id) && <em>新增</em>}
-                  </span>
-                  <b>{formatMinutes(item.minutes)}</b>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <p className="notice">
-            确认后会生成新的排期版本，原排期保留在版本历史中；只有确认后才会更新当前排期。
-          </p>
-        </>
-      )}
-
+    <Modal title="未完成重排" close={() => { if (!busy) close() }}>
+      <label>选择未完成的任务
+        <select value={taskId} disabled={busy} onChange={e => {
+          setTaskId(e.target.value)
+          setMinutes('')
+          reset()
+        }}>
+          {available.map(t => <option key={t.taskId} value={t.taskId}>
+            {assignments.find(a => a.id === t.assignmentId)?.course} · {t.title}
+          </option>)}
+        </select>
+      </label>
+      <p className="muted">原估时 {task?.estimateMin} 分钟{assignment && ' · ' + when(assignment.dueAt) + ' 截止'}</p>
+      <label>从现在起还需多少分钟？
+        <input type="number" min={1} max={480} step={1} value={minutes} disabled={busy}
+          placeholder="填写 1–480 的整数" onChange={e => { setMinutes(e.target.value); reset() }} />
+      </label>
+      {!available.length && <p className="notice">本周任务都已完成，没有可重排的未完成任务。</p>}
+      {!preview && <p className="muted">填写剩余总时间，包含已经安排的未来时段。系统会扣除各周尚可使用的时间，只在所选周追加缺少的部分。</p>}
+      {minutes && !valid && <p role="alert" className="error">请输入 1–480 之间的整数。</p>}
+      {preview && <section aria-live="polite">
+        <p className="reason">还需 {remainingMinutes} 分钟，已有安排可用 {preview.futureMinutes} 分钟。
+          <strong>{preview.extraMinutes ? '需再排 ' + preview.extraMinutes + ' 分钟。' : '已有安排足够，无需新增时间块。'}</strong>
+        </p>
+        {(preview.changed || preview.extraMinutes > 0) && <AddedBlocks preview={preview} />}
+        {preview.changed && <p className="muted">
+          确认后生成 V{plan.version + 1}。
+          {preview.summary.unscheduledMinutes === 0
+            ? '这项任务的剩余时间已全部排入。'
+            : '未排入的时间将保留为待排缺口。'}
+          取消将保留当前版本。
+        </p>}
+      </section>}
+      {error && <p role="alert" className="error">{message(error)}{' '}
+        {error.status === 409 && <button onClick={reload}>刷新周计划</button>}
+      </p>}
       <div className="actions">
-        <button type="button" onClick={onClose} disabled={saving || refreshing}>取消</button>
-        <button type="button" className="primary" onClick={() => void confirm()}
-          disabled={!preview || saving || refreshing || !!conflict || preview.additionalMinutes === 0}>
-          <Check />{saving ? '重排中…' : '确认重排'}
+        <button disabled={busy} onClick={close}>取消</button>
+        <button className="primary" disabled={busy || !valid || !task || preview?.changed === false}
+          onClick={() => void submit()}>
+          {busy ? '处理中…' : !preview ? '预览重排' : !preview.changed ? '无变更'
+            : preview.items.length ? '确认重排' : '仅更新缺口'}
         </button>
       </div>
-      {preview && preview.additionalMinutes > 0 && preview.gaps.length > 0 && (
-        <p className="warn">
-          <AlertTriangle size={15} /> 预览中仍有 {preview.gaps.length} 项无法排入，可调整可用时间后再试。
-        </p>
-      )}
-    </dialog>
+    </Modal>
   )
 }

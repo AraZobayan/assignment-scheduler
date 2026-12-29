@@ -18,6 +18,65 @@ function ms(value) {
 
 const confirmedSampleAssignments = async () => cloneSampleInput().assignments
 
+test('未完成重排保留锁定块和其他任务，部分排入受缓冲限制，并发确认只发布一次', async () => {
+  const repository = new MemoryScheduleRepository()
+  const service = new ScheduleService({
+    repository, now: () => new Date('2030-01-07T00:00Z'),
+    listAssignments: async () => [
+      { id: 'a', title: '原型', course: '设计', status: 'confirmed', dueAt: '2030-01-07T20:00' },
+    ],
+  })
+  const input = {
+    week: '2030-01-07',
+    availability: [{ start: '2030-01-07T09:00', end: '2030-01-07T11:30', confidence: 'confirmed' }],
+    tasks: ['t1', 't2'].map(id => ({ id, assignmentId: 'a', estimateMin: 40 })),
+  }
+  await assert.rejects(service.generate('user', {
+    ...input, tasks: [{ ...input.tasks[0], demandVersion: 1, initialMin: 900, remainingMin: 900 }],
+  }), { code: 'VALIDATION_ERROR' })
+  const plan = await service.generate('user', input)
+  const { id } = plan
+  await service.patch('user', id, { version: 1, actions: [{ type: 'lock', itemId: plan.items[0].id }] })
+  const active = await service.accept('user', id, { version: 2 })
+  const body = { version: 2, taskId: 't1', remainingMinutes: 130 }
+  const preview = await service.recover('user', id, body)
+  assert.equal(preview.futureMinutes, 40)
+  assert.equal(preview.summary.scheduledMinutes, 40)
+  assert.equal(preview.summary.unscheduledMinutes, 50)
+  assert.equal(repository.outbox.length, 1)
+  const accept = () => service.recover('user', id, { ...body, preview }, true)
+  const results = await Promise.allSettled([accept(), accept()])
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+  assert.equal(results.find(r => r.status === 'rejected').reason.code, 'VERSION_CONFLICT')
+  const next = await service.get('user', id)
+  assert.deepEqual(next.items.slice(0, 2), active.items)
+  assertNoOverlap(next.items)
+  assert.equal(next.summary.scheduledMinutes, 120)
+  assert.equal(next.gaps[0].remainingMinutes, 50)
+  assert.equal(repository.outbox.length, 2)
+})
+
+test('同一任务连续拆块，尽量不留下小于最短块的尾数，也不挤占缓冲', () => {
+  const slot = (start, end) => ({
+    start: '2030-01-07T' + start, end: '2030-01-07T' + end, confidence: 'confirmed',
+  })
+  const plan = (estimateMin, ...availability) => generatePlan({
+    now: '2030-01-07T08:00', week: '2030-01-07',
+    assignments: [{ id: 'a', course: '数据库', title: '实验', dueAt: '2030-01-08T08:00' }],
+    tasks: [{ id: 't', assignmentId: 'a', estimateMin }], availability,
+  })
+  const long = plan(180, slot('18:00', '22:00'))
+  assert.deepEqual(long.items.map(i => i.minutes), [120, 60])
+  assertNoOverlap(long.items)
+  assert.equal(long.summary.unscheduledMinutes, 0)
+  const a = slot('09:00', '11:00')
+  const b = slot('13:00', '15:00')
+  assert.deepEqual(plan(100, a, b).items.map(i => i.minutes), [85, 15])
+  assert.deepEqual(plan(130, slot('18:00', '22:00')).items.map(i => i.minutes), [115, 15])
+  assert.equal(plan(100, a).summary.unscheduledMinutes, 4)
+  assert.equal(plan(200, slot('18:00', '22:00')).summary.scheduledMinutes, 192)
+})
+
 function assertNoOverlap(items) {
   const sorted = [...items].sort((a, b) => ms(a.start) - ms(b.start))
   for (let i = 1; i < sorted.length; i += 1) {
@@ -406,6 +465,7 @@ test('草稿：手动移动后自动锁定，重排不会回到原时间', async
   assert.equal(movedItem.adjusted, true)
   assert.equal(movedItem.locked, true)
   assert.match(movedItem.reason, /^手动调整并固定：/)
+  assert.equal(moved.comparison.changes.find(c => c.after?.id === codeItem.id).kind, 'moved')
 
   const replanned = await service.patch('alice', draft.id, {
     version: 2,
@@ -416,6 +476,11 @@ test('草稿：手动移动后自动锁定，重排不会回到原时间', async
   assert.equal(after.start, movedItem.start)
   assert.equal(after.end, movedItem.end)
   assert.equal(after.locked, true)
+  const unlocked = await service.patch('alice', draft.id, {
+    version: 3, actions: [{ type: 'unlock', itemId: after.id }],
+  })
+  assert.equal(unlocked.comparison.changes[0].kind, 'unlocked')
+  assert.match(unlocked.items.find(i => i.id === after.id).reason, /解锁/)
 })
 
 test('草稿：请求体里的未入库作业不能绕过确认，只使用服务端已确认作业', async () => {

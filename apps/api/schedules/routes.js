@@ -1,4 +1,5 @@
-import { ScheduleError } from './scheduler.js'
+import { ScheduleError, normalizeWeek } from './scheduler.js'
+import { getTimetable, saveTimetable } from './timetable.js'
 import { ScheduleService } from './service.js'
 import { ownerFromRequest, isUuid } from '../identity.js'
 import { openDatabase } from '../database.js'
@@ -6,7 +7,7 @@ import { ReminderService } from '../reminders/service.js'
 import { reminderRoutes } from '../reminders/routes.js'
 import { PgScheduleRepository } from './repository.js'
 import { ProgressService } from '../progress/service.js'
-import { listCompletedTasks } from '../progress/history.js'
+import { isTaskCompleted, listCompletedTasks } from '../progress/history.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -45,10 +46,17 @@ export async function scheduleRoutes(app, options = {}) {
     service = new ScheduleService({
       repository,
       listAssignments: options.listAssignments,
+      readConfirmed: options.readConfirmed,
       getAvailability: options.getAvailability,
       listCompletedTasks:
         options.listCompletedTasks ??
         (database ? owner => listCompletedTasks(database, owner) : undefined),
+      isTaskCompleted:
+        options.isTaskCompleted ??
+        (database
+          ? (owner, assignmentId, taskId) => isTaskCompleted(database, owner, assignmentId, taskId)
+          : undefined),
+      timetable: database ? owner => getTimetable(database, owner) : undefined,
       now: options.now,
     })
   }
@@ -91,6 +99,7 @@ export async function scheduleRoutes(app, options = {}) {
   // 作业只能来自服务端可信来源（已注入的读取函数或 GET /api/assignments），
   // 绝不读取请求体里的 assignments，避免绕过导入确认流程。
   async function resolveAssignments(request, owner) {
+    if (options.readConfirmed) return options.readConfirmed(owner)
     if (typeof options.listAssignments === 'function') {
       return confirmedAssignments(await options.listAssignments(owner, request))
     }
@@ -124,6 +133,27 @@ export async function scheduleRoutes(app, options = {}) {
     return undefined
   }
 
+  if (database) {
+    app.get('/api/timetable', request => getTimetable(database, ownerOf(request)))
+    app.put('/api/timetable', async (request, reply) => {
+      try {
+        return await saveTimetable(database, ownerOf(request), request.body, service.clockNowMs())
+      } catch (error) {
+        return sendError(app, reply, error)
+      }
+    })
+  }
+
+  app.get('/api/schedules', async (request, reply) => {
+    try {
+      const week = normalizeWeek(request.query.week, service.clockNowMs())
+      const owner = ownerOf(request)
+      return await service.weekView(owner, week, await resolveAssignments(request, owner))
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
   app.post('/api/schedules', async (request, reply) => {
     try {
       const body =
@@ -133,7 +163,8 @@ export async function scheduleRoutes(app, options = {}) {
       const owner = ownerOf(request)
       const assignments = await resolveAssignments(request, owner)
       // 显式丢弃客户端提交的 assignments，只使用服务端确认过的数据。
-      const { assignments: _untrustedAssignments, ...clientInput } = body
+      const { assignments: _untrustedAssignments, now: _now, fixedItems: _fixed,
+        lockedItems: _locked, ...clientInput } = body
       const availability = await resolveAvailability(request, clientInput, owner)
       const schedule = await service.generate(
         owner,
@@ -141,19 +172,6 @@ export async function scheduleRoutes(app, options = {}) {
         { assignments },
       )
       return reply.code(201).send(schedule)
-    } catch (error) {
-      return sendError(app, reply, error)
-    }
-  })
-
-  app.get('/api/schedules', async (request, reply) => {
-    try {
-      const owner = ownerOf(request)
-      const week = request.query?.week
-      if (!week) {
-        throw new ScheduleError('VALIDATION_ERROR', 'week 不能为空', 400, { field: 'week' })
-      }
-      return reply.send({ schedule: await service.findForWeek(owner, week) })
     } catch (error) {
       return sendError(app, reply, error)
     }
@@ -182,7 +200,9 @@ export async function scheduleRoutes(app, options = {}) {
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
           ? request.body
           : {}
-      return reply.send(await service.patch(owner, request.params.id, body))
+      const trusted = body.replan === true || body.replan === 'all' || body.replan?.all === true
+        ? { assignments: await resolveAssignments(request, owner) } : {}
+      return reply.send(await service.patch(owner, request.params.id, { ...body, now: undefined }, trusted))
     } catch (error) {
       return sendError(app, reply, error)
     }
@@ -198,7 +218,7 @@ export async function scheduleRoutes(app, options = {}) {
         request.body && typeof request.body === 'object' && !Array.isArray(request.body)
           ? request.body
           : {}
-      return reply.send(await service.accept(owner, request.params.id, body))
+      return reply.send(await service.accept(owner, request.params.id, { version: body.version }))
     } catch (error) {
       return sendError(app, reply, error)
     }
@@ -236,41 +256,26 @@ export async function scheduleRoutes(app, options = {}) {
     }
   })
 
-  app.post('/api/schedules/:id/recover/preview', async (request, reply) => {
-    try {
-      const owner = ownerOf(request)
-      if (!isUuid(request.params.id)) {
-        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
+  for (const confirm of [false, true]) {
+    app.post('/api/schedules/:id/recover' + (confirm ? '/accept' : ''), async (request, reply) => {
+      try {
+        if (!isUuid(request.params.id)) throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到周计划', 404)
+        return reply.send(await service.recover(ownerOf(request), request.params.id, request.body ?? {}, confirm))
+      } catch (error) {
+        return sendError(app, reply, error)
       }
-      const body =
-        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
-          ? request.body
-          : {}
-      return reply.send(
-        await requireProgressService().previewRecovery(owner, request.params.id, body),
-      )
-    } catch (error) {
-      return sendError(app, reply, error)
-    }
-  })
+    })
 
-  app.post('/api/schedules/:id/recover/confirm', async (request, reply) => {
-    try {
-      const owner = ownerOf(request)
-      if (!isUuid(request.params.id)) {
-        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
+    app.post('/api/schedules/:id/supplement' + (confirm ? '/accept' : ''), async (request, reply) => {
+      try {
+        const owner = ownerOf(request)
+        const assignments = await resolveAssignments(request, owner)
+        return reply.send(await service.supplement(owner, request.params.id, request.body ?? {}, assignments, confirm))
+      } catch (error) {
+        return sendError(app, reply, error)
       }
-      const body =
-        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
-          ? request.body
-          : {}
-      return reply.send(
-        await requireProgressService().confirmRecovery(owner, request.params.id, body),
-      )
-    } catch (error) {
-      return sendError(app, reply, error)
-    }
-  })
+    })
+  }
 
   const reminderService =
     options.reminderService ??

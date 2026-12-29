@@ -329,7 +329,7 @@ test('提醒去重：同一份作业进入两个不同周生效计划，相同�
     ...base,
     week,
     assignments,
-    tasks: [{ ...base.tasks[0], id: 't-shared', assignmentId: 'a1' }],
+    tasks: [{ ...base.tasks[0], id: 't-shared', assignmentId: 'a1', estimateMin: 192 }],
     availability: [
       {
         id: `slot-${week}`,
@@ -346,12 +346,15 @@ test('提醒去重：同一份作业进入两个不同周生效计划，相同�
     inputFor('2027-02-08', '2027-02-09T09:00', '2027-02-09T11:00'),
     { assignments },
   )
+  assert.equal(first.summary.unscheduledMinutes, 96)
+  await scheduleService.accept(owner, first.id, { version: 1, now: ACCEPT_NOW })
   const second = await scheduleService.generate(
     owner,
     inputFor('2027-02-15', '2027-02-16T09:00', '2027-02-16T11:00'),
     { assignments },
   )
-  await scheduleService.accept(owner, first.id, { version: 1, now: ACCEPT_NOW })
+  assert.equal(second.summary.scheduledMinutes, 96)
+  assert.equal(second.summary.unscheduledMinutes, 0)
   await scheduleService.accept(owner, second.id, { version: 1, now: ACCEPT_NOW })
   const reminderService = new ReminderService({ database })
   await reminderService.scan({ now: new Date('2027-02-08T00:05:00.000Z') })

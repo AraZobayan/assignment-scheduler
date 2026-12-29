@@ -1,12 +1,14 @@
 import Fastify from 'fastify'
 import { openDatabase } from './database.js'
-import { registerOwnerIdentity } from './identity.js'
+import { ownerFromRequest, registerOwnerIdentity } from './identity.js'
+import { profileRoutes } from './profile.js'
+import { ReminderService } from './reminders/service.js'
 import { importRoutes } from './imports/routes.js'
 import { scheduleRoutes } from './schedules/routes.js'
 
 export function createApp(options = {}, services = {}) {
   const app = Fastify(options)
-  registerOwnerIdentity(app)
+  registerOwnerIdentity(app, services.demo === true)
   app.register(async scope => {
     let database = services.database
     if (!database) {
@@ -21,11 +23,19 @@ export function createApp(options = {}, services = {}) {
       })
       scope.addHook('onClose', async () => database.close())
     }
-    const shared = { ...services, database }
-    await importRoutes(scope, shared)
+    const reminderService = services.reminderService ?? new ReminderService({
+      database, now: services.now,
+      personalMail: !!services.mailer || !!services.demo || services.emailWebhook === false,
+    })
+    const shared = { ...services, database, reminderService }
+    await profileRoutes(scope, {
+      database, service: reminderService, ownerOf: services.ownerOf ?? ownerFromRequest,
+      mailer: services.mailer, emailWebhook: services.emailWebhook,
+    })
+    const imports = await importRoutes(scope, shared)
     await scheduleRoutes(scope, {
       ...shared,
-      inject: request => app.inject(request),
+      readConfirmed: services.listAssignments ? undefined : imports.listForPlanning,
     })
   })
   app.get('/api/health', async () => ({ status: 'ok' }))

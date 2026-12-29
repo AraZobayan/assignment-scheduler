@@ -81,6 +81,14 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
           source: 'self',
           kind: 'block',
         },
+        {
+          id: 's3',
+          start: '2027-02-08T13:00',
+          end: '2027-02-08T15:00',
+          confidence: 'confirmed',
+          source: 'self',
+          kind: 'block',
+        },
       ],
       preferences: { minChunk: 15, maxChunk: 120, bufferRatio: 0 },
       tasks: [
@@ -124,7 +132,7 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
     scheduleVersion: 1,
     revision: 0,
     actualMinutes: 65,
-    remainingMinutes: 90,
+    remainingMinutes: 240,
     status: 'partial',
     now: '2027-02-08T01:30:00.000Z',
   }
@@ -137,7 +145,7 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
   assert.equal(saved.statusCode, 200, saved.body)
   assert.equal(saved.json().progressVersion, 1)
   assert.equal(saved.json().tasks[0].actualMinutes, 65)
-  assert.equal(saved.json().tasks[0].remainingMinutes, 90)
+  assert.equal(saved.json().tasks[0].remainingMinutes, 240)
   assert.equal(saved.json().items[0].feedback.actualMinutes, 65)
 
   const repeated = await app.inject({
@@ -152,32 +160,31 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
 
   const preview = await app.inject({
     method: 'POST',
-    url: `/api/schedules/${draft.id}/recover/preview`,
+    url: `/api/schedules/${draft.id}/recover`,
     headers: { cookie },
     payload: {
-      scheduleVersion: 1,
+      version: 1,
       progressVersion: 1,
       taskId: 't1',
-      remainingMinutes: 90,
-      now: '2027-02-08T01:35:00.000Z',
+      remainingMinutes: 240,
     },
   })
   assert.equal(preview.statusCode, 200, preview.body)
-  assert.equal(preview.json().existingFutureMinutes, 75)
-  assert.equal(preview.json().additionalMinutes, 15)
-  assert.equal(preview.json().items[0].id, first.id)
-  assert.equal(preview.json().items[1].id, second.id)
+  assert.equal(preview.json().futureMinutes, 195)
+  assert.equal(preview.json().extraMinutes, 45)
+  assert.equal(preview.json().items.length, 1)
+  assert.equal(preview.json().changed, true)
 
   const confirmedRecovery = await app.inject({
     method: 'POST',
-    url: `/api/schedules/${draft.id}/recover/confirm`,
+    url: `/api/schedules/${draft.id}/recover/accept`,
     headers: { cookie },
     payload: {
-      scheduleVersion: 1,
+      version: 1,
       progressVersion: 1,
       taskId: 't1',
-      remainingMinutes: 90,
-      now: '2027-02-08T01:40:00.000Z',
+      remainingMinutes: 240,
+      preview: preview.json(),
     },
   })
   assert.equal(confirmedRecovery.statusCode, 200, confirmedRecovery.body)
@@ -186,14 +193,14 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
 
   const staleRecovery = await app.inject({
     method: 'POST',
-    url: `/api/schedules/${draft.id}/recover/confirm`,
+    url: `/api/schedules/${draft.id}/recover/accept`,
     headers: { cookie },
     payload: {
-      scheduleVersion: 1,
+      version: 1,
       progressVersion: 1,
       taskId: 't1',
-      remainingMinutes: 90,
-      now: '2027-02-08T01:45:00.000Z',
+      remainingMinutes: 240,
+      preview: preview.json(),
     },
   })
   assert.equal(staleRecovery.statusCode, 409)

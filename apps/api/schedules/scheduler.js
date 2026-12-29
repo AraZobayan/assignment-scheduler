@@ -294,10 +294,13 @@ export function normalizeScheduleInput(input = {}) {
       throw validationError('任务估时需为 5–480 分钟的整数', { taskId: id })
     }
     const remainingMin = raw.remainingMin ?? estimateMin
+    // 学生确认的追加需求可以超过最初估时。版本和总量只来自服务端快照。
+    const demandVersion = Number.isSafeInteger(raw.demandVersion) && raw.demandVersion > 0 ? raw.demandVersion : 0
+    const limit = demandVersion && Number.isSafeInteger(raw.initialMin) ? raw.initialMin : estimateMin
     if (
       !Number.isInteger(remainingMin) ||
       remainingMin < 0 ||
-      remainingMin > estimateMin
+      remainingMin > limit
     ) {
       throw validationError('任务剩余工时需为 0–估时 的整数', { taskId: id })
     }
@@ -327,6 +330,7 @@ export function normalizeScheduleInput(input = {}) {
       dueAtMs: assignment.dueAtMs,
       estimateMin,
       remainingMin,
+      demandVersion,
       risk,
       estimateSource,
       estimateBasis,
@@ -512,7 +516,7 @@ export function buildFreeIntervals(normalized, options = {}) {
   return pieces.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
 }
 
-function slotCapacity(slot, preferences) {
+export function slotCapacity(slot, preferences) {
   const durationMs = slot.endMs - slot.startMs
   const factor = preferences.confidenceFactors[slot.confidence] ?? 0.8
   const capacity = Math.max(
@@ -742,7 +746,7 @@ function uniqueItemId(base, items) {
  * fixedItems / lockedItems 中已有的时间块会原样保留；如果传 lockedItems，
  * 未显式写 locked 的块默认视为锁定。fixedItems 会从可用容量中扣除。
  */
-export function generatePlan(input = {}) {
+export function generatePlan(input = {}, { reserved = [] } = {}) {
   const normalized = normalizeScheduleInput(input)
   const { nowMs, preferences, tasks, assignments } = normalized
 
@@ -755,14 +759,26 @@ export function generatePlan(input = {}) {
     scopeDays: normalized.scopeDays,
     clipPast: true,
   })
-  const fixedRanges = mergeRanges(fixedItems.map(item => ({ startMs: item.startMs, endMs: item.endMs })))
+  // 补排时，原计划只占用时间和容量，不再作为新任务或新时间块返回。
+  const fixedRanges = mergeRanges([
+    ...fixedItems.map(item => ({ startMs: item.startMs, endMs: item.endMs })),
+    ...reserved.map(item => ({ startMs: Date.parse(item.start), endMs: Date.parse(item.end) })),
+  ])
   const slots = []
   for (const piece of free) {
-    for (const remainingPiece of subtractRanges([piece], fixedRanges)) {
-      const { capacityMinutes, maxTake } = slotCapacity(remainingPiece, preferences)
+    // 锁定块也消耗原时段的可用额度。切割后再次按比例折算会把原有缓冲排成作业。
+    const parts = subtractRanges([piece], fixedRanges)
+    const freeMs = parts.reduce((total, part) => total + part.endMs - part.startMs, 0)
+    const fixedMinutes = Math.ceil((piece.endMs - piece.startMs - freeMs) / MINUTE_MS)
+    const { capacityMinutes: total, maxTake } = slotCapacity(piece, preferences)
+    const budget = { left: total - fixedMinutes }
+    for (const remainingPiece of parts) {
+      const capacityMinutes = Math.min(budget.left,
+        Math.floor((remainingPiece.endMs - remainingPiece.startMs) / MINUTE_MS))
       if (capacityMinutes < preferences.minChunk) continue
       slots.push({
         ...remainingPiece,
+        budget,
         capacityMinutes,
         maxTake,
         usedMinutes: 0,
@@ -772,7 +788,6 @@ export function generatePlan(input = {}) {
   }
 
   const items = [...fixedItems]
-  const taskMap = new Map(tasks.map(task => [task.id, task]))
   const taskRemaining = new Map(tasks.map(task => [task.id, task.remainingMin]))
   const order = tasks
     .filter(task => task.remainingMin > 0)
@@ -793,44 +808,49 @@ export function generatePlan(input = {}) {
       )
     })
 
-    for (const slot of orderedSlots) {
+    // 将单块上限与时段总容量分开。尾数不足最短块时，只有确认下一块能放下才挪分钟。
+    function room(slot, previous, taken = 0) {
+      if (slot.confidence === 'unknown' && task.risk !== 'low') return 0
+      const used = slot.usedMinutes + (slot === previous ? taken : 0)
+      const available = Math.floor((Math.min(slot.endMs, task.dueAtMs) - slot.startMs) / MINUTE_MS)
+      return Math.min(slot.maxTake, slot.budget.left - (slot.budget === previous?.budget ? taken : 0),
+        slot.capacityMinutes - used, available - used)
+    }
+    const min = preferences.minChunk
+    for (const [index, slot] of orderedSlots.entries()) {
       if (remaining < preferences.minChunk) break
-      const capacityLeft = slot.capacityMinutes - slot.usedMinutes
-      if (capacityLeft < preferences.minChunk) continue
-      if (slot.confidence === 'unknown' && task.risk !== 'low') continue
-
-      const cursorMs = slot.startMs + slot.usedMinutes * MINUTE_MS
-      const latestEndMs = Math.min(slot.endMs, task.dueAtMs)
-      const availableMinutes = Math.floor(
-        (latestEndMs - cursorMs) / MINUTE_MS,
-      )
-      if (availableMinutes < preferences.minChunk) continue
-
-      const take = Math.min(remaining, capacityLeft, slot.maxTake, availableMinutes)
-      if (take < preferences.minChunk) continue
-
-      const startMs = cursorMs
-      const endMs = startMs + take * MINUTE_MS
-      const id = uniqueItemId(`item-${task.id}-${startMs}`, items)
-      items.push({
-        id,
-        taskId: task.id,
-        assignmentId: task.assignmentId,
-        course: task.course,
-        title: task.title,
-        startMs,
-        endMs,
-        minutes: take,
-        locked: false,
-        confidence: slot.confidence,
-        slotId: slot.id,
-        reason: buildReason(task, slot, take, slot.capacityMinutes, task.dueAtMs),
-        adjusted: false,
-      })
-      slot.usedMinutes += take
-      slot.cursorMs = endMs
-      remaining -= take
-      taskRemaining.set(task.id, remaining)
+      while (remaining >= min) {
+        let take = Math.min(remaining, room(slot))
+        if (take < min) break
+        if (take < remaining && remaining - take < min) {
+          const reduced = remaining - min
+          if (reduced >= min && orderedSlots.slice(index).some(s => room(s, slot, reduced) >= min)) {
+            take = reduced
+          } else if (orderedSlots.slice(index + 1).some(s => room(s) >= remaining)) {
+            break
+          }
+        }
+        const startMs = slot.cursorMs
+        const endMs = startMs + take * MINUTE_MS
+        items.push({
+          id: uniqueItemId(`item-${task.id}-${startMs}`, reserved.length ? [...reserved, ...items] : items),
+          taskId: task.id,
+          assignmentId: task.assignmentId,
+          course: task.course,
+          title: task.title,
+          startMs, endMs, minutes: take,
+          locked: false,
+          confidence: slot.confidence,
+          slotId: slot.id,
+          reason: buildReason(task, slot, take, slot.capacityMinutes, task.dueAtMs),
+          adjusted: false,
+        })
+        slot.usedMinutes += take
+        slot.budget.left -= take
+        slot.cursorMs = endMs
+        remaining -= take
+        taskRemaining.set(task.id, remaining)
+      }
     }
   }
 
@@ -928,7 +948,10 @@ export function validatePlacement({ normalized, task, item, startMs, endMs, item
     blocked => startMs < blocked.endMs && endMs > blocked.startMs,
   )
   if (blockedConflict) {
-    throw new ScheduleError('SLOT_CONFLICT', '目标时段与固定占用重叠', 409, {
+    const reason = blockedConflict.source === 'class'
+      ? '目标时间与「' + blockedConflict.reason + '」上课时间重叠，请选择课外时段。'
+      : '目标时段与固定占用重叠'
+    throw new ScheduleError('SLOT_CONFLICT', reason, 409, {
       blocked: blockedConflict.reason,
     })
   }

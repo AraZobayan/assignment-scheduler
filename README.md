@@ -1,6 +1,38 @@
 # 智能作业排期与提醒助手
-- 已经发出的请求可以正常完成。如果投递期间关闭提醒或更换提前量，失败后只保留日志并停用旧实例。每次选择备用通道前，Worker 按设置、提醒的顺序加行锁，读取最新规则并在事务结束后调用网关。
+
 把课程作业说明转成可核对的任务，根据空闲时段生成排期草稿，学生接受后按已生效计划持久化提醒。项目包含 Web、API 和独立 Worker；PostgreSQL 是业务事实来源，Redis / BullMQ 负责可靠投递。
+
+## 答辩演示
+
+安装依赖后在仓库根目录执行 `npm run demo`，打开 http://127.0.0.1:5180/ 。右上角「演示用例」可重新开始五个场景，日期自动取北京时间下周。演示使用独立 Cookie 和内存 PGlite，服务重启后清空。提醒由同一进程每 2 秒扫描一次，不依赖 Redis。用例 05 可通过 QQ SMTP 发送真实邮件。切换场景会移除当前演示邮箱绑定，请先选择用例再绑定。
+
+### 个人中心与 QQ SMTP
+
+1. 在 [QQ 邮箱网页版](https://mail.qq.com/) 的设置中找到「账号与安全 → 安全设置」，开启 IMAP/SMTP 或 POP3/SMTP，按提示完成身份确认并生成授权码。参见[授权码获取说明](https://consumer.huawei.com/cn/support/content/zh-cn16108643/)。
+2. 在项目根目录创建 `.env`（已有则编辑，模板见 [.env.example](.env.example)）。填写 `QQ_SMTP_USER` 为完整发件邮箱，例如 `123456@qq.com`，`QQ_SMTP_AUTH_CODE` 为该账号的 SMTP 授权码。不要填 QQ 密码。不要把授权码提交到 Git、放入 VITE_ 变量或在投影上展示。程序使用 smtp.qq.com 465 端口和 TLS。
+3. 执行 `npm run mail:check` 验证网络与认证，不发信。环境变量优先于文件。演示版刷新页面即可读取新配置。常规模式在根目录启动或重启 `npm run dev:api` 与 `npm run dev:worker`，两者需共用 PostgreSQL 与相同发件配置。只启动 API 可以发验证码和测试邮件，定时提醒还需要 Redis 和 Worker。
+4. 进入「个人中心」，输入学生的收件邮箱，发送并填写六位验证码，点击「验证并绑定」。可发送测试邮件或更换、解绑。身份沿用浏览器 Cookie，邮箱验证不提供跨设备登录。验证码 10 分钟有效，输错 5 次或 API 重启后失效。同一身份或同一地址同类邮件限每 60 秒一次。验证和测试合计每个地址每小时最多 8 次，每个来源 IP 每小时最多 30 次。
+5. 在「提醒中心 → 提醒设置」选择「邮件 → 站内」并保存。接受周计划后才生成提醒。用例 05 仅生成一份作业的一条截止提醒，提前量 43200 分钟，接受后会在扫描时补发。未配置或未绑定可用站内通道。SMTP 接受不保证进入收件箱，需检查实际收件及垃圾邮件。投递失败按规则重试或降级。解绑会移除待发邮件通道，已发出的请求无法撤回。
+
+接口包括 `GET /api/profile`、`PUT /api/profile`（nickname）、`POST /api/profile/email/code`（email）、`POST /api/profile/email/verify`（email、code）、`POST /api/profile/email/test`（空 JSON 对象）和 `DELETE /api/profile/email`。测试与提醒的收件人由服务器查找，客户端无法指定其他收件人。配置 QQ SMTP 时优先于旧邮件 Webhook。生产环境对外开放前需替换开发身份并加强访问控制。
+
+每周课表由 `GET/PUT /api/timetable` 按当前用户保存，课程和自习均使用北京时间，day 为 0（周一）至 6（周日），保存时带上读取的 version。排期时服务端自动扣除课程，即便手工提供空闲区间也要避课。未设置自习时默认每天 18:30–21:30。修改课表或新增作业后，草稿需全周重排。计划生效后，学生可预览并确认补排新增作业，原有时间块保持不动。
+
+课堂演示建议先点用例 01 的「首页原型」查看容量计算。再用 03 增加周二 18:30–21:00 自习，保存后返回周计划，重新排期并打开「版本对比」。实际可排容量增加 120 分钟，缺口从 400 降至 280 分钟，工时排入比例从 20% 升至 44%。
+
+### 课堂演示 · 作业比预计更费时
+
+1. 选择用例 01，接受周计划。打开周五的「架构设计图」，点击「还没完成，重新安排」，也可以从周计划顶部的「未完成重排」选择任务。
+2. 填写从现在起还需 190 分钟。周五已有 100 分钟，预览只增加周六 13:30–15:00 的 90 分钟。先取消展示版本不变，再次预览并确认。对比 V1 和 V2，原 5 个时间块保留，已排工时从 500 增至 590 分钟。
+3. 再输入 190 分钟，已有安排足够，不能重复确认。若希望展示容量不足，可以改选截止更早的「首页原型」，查看缺口后取消。
+
+已生效计划采用增量重排。手填 1–480 分钟代表该任务从现在起的全部剩余工时。系统扣除各生效周同任务的未来分钟，进行中的块只扣尚未过去的整分钟。新增块遵守所选周的自习、课程、原有时间块、缓冲和截止约束。已有时间块不会因为估时变小而缩短。没有足够空位时可只更新缺口，之后调整自习时段再预览，或在截止前的其他周排入。已接入实际耗时与剩余工时反馈；个性化估时尚未接入。
+
+### 本机 Qwen3:8B 评测
+
+阅读[评测报告](eval/评测报告.md)、[50 条合成通知及标准答案](eval/cases.mjs)和[逐条原始结果](eval/results.jsonl)。在根目录运行 `npm run eval:report` 即可离线重新计分。重新实测前先启动本机 Ollama，确保 `ollama list` 中有 `qwen3:8b`，再执行 `npm run eval:qwen`。脚本固定使用本机 11434 端口、20 秒单条超时和生产解析器，完成后替换上次结果。请勿把真实学生的未脱敏通知或模型原文提交到仓库。
+
+组内分工见[组员 A · 实际耗时与剩余工时反馈](docs/组员A-实际耗时与剩余工时反馈.md)和[组员 B · 历史数据个性化估时](docs/组员B-历史数据个性化估时.md)。
 
 ## 本地启动
 
@@ -21,7 +53,7 @@ npm run dev:api
 npm run dev:web
 ```
 
-打开 http://localhost:5173，点击「填入示例 → 解析说明」，修改作业名称后点「确认入库」。页面顶部可切换到「排期与学习进度」：可按周生成、接受排期，接受后在已开始的时间块记录学习进度，并按剩余工时预览、确认重排。默认使用 **同一个 PGlite 实例**同时保存导入记录、排期草稿、学习反馈和提醒设置，数据目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离；导入、排期、进度和提醒接口共用该身份。完整演示步骤见 [学习进度与重排使用指南](docs/学习进度与重排使用指南.md)。
+打开 http://localhost:5173，在「我的课表」录入课程及自习时段，再到「作业导入」点击「填入示例 → 解析说明 → 确认入库」，前往周计划生成并接受排期。周计划中可在已开始的时间块记录学习进度，并按剩余工时预览、确认重排。默认使用 **同一个 PGlite 实例**保存导入记录、排期、学习反馈和提醒设置，数据目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离。独立 Worker 需要下文的 PostgreSQL 配置。完整演示步骤见 [学习进度与重排使用指南](docs/学习进度与重排使用指南.md)。
 
 ### 完整提醒链路（PostgreSQL 16 + Redis 7 + Worker）
 
@@ -61,7 +93,9 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 本地规则识别带标签的字段和明确的年月日、时分。置信度是规则匹配强度或模型返回的分数，低于 80% 的候选项和缺失的必填项会标黄。取消会删除草稿，保留输入框中的文字供修改。确认后才会生成可供排期使用的作业。
 
-可选 AI 解析由 API 进程读取环境变量 `IMPORT_AI_URL`（完整的 Chat Completions 兼容地址）、`IMPORT_AI_MODEL` 和 `IMPORT_AI_KEY`。配置地址和模型后，页面会提供勾选项。勾选后服务端会遮盖常见的姓名、学号和邮箱标记，再发给模型。总超时 8 秒，最多重试一次，失败时切换到本地规则。
+发布时间、相对日期、缺少具体时间或冲突的截止日期需要人工核对。多处日期中只有一个明确截止候选时会标黄。AI 给出的截止时间和原文证据都要与本地提取结果一致，否则重试并回退到本地规则。可手动确认过期作业，系统只保留导入记录。
+
+可选 AI 解析由 API 进程读取环境变量 `IMPORT_AI_URL`（完整的 Chat Completions 兼容地址）、`IMPORT_AI_MODEL` 和 `IMPORT_AI_KEY`。配置地址和模型后，页面会提供勾选项。勾选后服务端会遮盖常见的姓名、学号和邮箱标记，再发给模型。默认总超时 8 秒，最多重试一次，失败时切换到本地规则；可用 `IMPORT_AI_TIMEOUT_MS` 调整超时。使用本地 Ollama + Qwen3 时，设置 `IMPORT_AI_URL=http://127.0.0.1:11434/v1/chat/completions`、`IMPORT_AI_MODEL=qwen3:8b`，并建议设置 `IMPORT_AI_REASONING_EFFORT=none` 关闭思考模式，否则可能因思考耗时超过超时而回退。
 
 | 接口 | 请求及响应 |
 | --- | --- |
@@ -74,24 +108,30 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 | 接口 | 说明 |
 | --- | --- |
-| `POST /api/schedules` | 传入 `now, week, availability, blocked, preferences, tasks`。`assignments` 只能由服务端读取已确认作业，请求体里的同名字段被忽略。生成 DRAFT v1；同一 owner 同一周重复生成返回 409 `SCHEDULE_EXISTS`。 |
-| `GET /api/schedules/:id?version=N` | 读取当前草稿或指定历史版本；其他 owner 读到 404。 |
+| `GET /api/schedules?week=YYYY-MM-DD` | 返回周计划、已确认作业、跨周工时 `workload`、草稿失效标志和生效计划实时缺口 `currentGaps`。 |
+| `POST /api/schedules` | 传入 `week, availability, blocked, preferences, tasks`。服务器读取当前时间、已确认作业与课表，忽略请求中的 `now, assignments, fixedItems, lockedItems`。同一用户同一周重复生成返回 409 `SCHEDULE_EXISTS`。 |
+| `GET /api/schedules/:id?version=N` | 读取当前或指定历史版本。`decisions` 解释时间块容量和约束，`comparison` 对比上一版。其他用户读到 404。 |
 | `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?}`，每次成功产生新版本。条件更新只允许写入仍为 DRAFT 且版本等于读取版本的记录，冲突返回 409。移动时间块会自动锁定，重排保留锁定块。 |
-| `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一版本并发接受**恰好一个 200**，其余为 409：先到者成功后，后续请求为 `SCHEDULE_ALREADY_ACCEPTED`；期间被 PATCH 改了版本则为 `VERSION_CONFLICT`。不再把重复接受当成幂等成功。 |
+| `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一有效版本并发接受时恰好一个请求成功，其余返回 409。重复接受返回 `SCHEDULE_ALREADY_ACCEPTED`，并发修改返回 `VERSION_CONFLICT`，作业或跨周工时变化返回 `STALE_ASSIGNMENTS`。 |
+| `POST /api/schedules/:id/supplement` | 传入 `{version}`，预览新增作业在空余容量中的安排和缺口，预览不写库。 |
+| `POST /api/schedules/:id/supplement/accept` | 传入 `{version, preview}`，服务端重新计算。结果变化时返回 409，确认成功生成新的 ACTIVE 版本。 |
 
-接受时，`status: DRAFT → ACTIVE` 与唯一一条 `schedule.accepted` Outbox 事件在同一数据库事务提交。PATCH 使用数据库层乐观锁，先开始的旧编辑不能在接受成功后把状态覆盖回草稿。
+首次接受和补排确认都在数据库事务中按用户锁定课表记录，重新检查作业范围、其他周已排工时与课表版本。每个生效版本只写一条 `schedule.accepted` Outbox 事件。PATCH 使用乐观锁，旧编辑无法覆盖已生效的计划。
+
+未完成重排调用 `POST /api/schedules/:id/recover`，提交 `{version, progressVersion, taskId, remainingMinutes}` 获取预览。确认时向 `POST /api/schedules/:id/recover/accept` 提交相同参数及完整的 `preview`。服务端重算结果，校验计划、课表、跨周需求版本和学习进度版本；完成后生成新版本并保留历史。预览不写入，确认成功后才递增生效版本并写入提醒事件。遇到 409 时先刷新再预览。
+
+允许提前安排未来到期的作业。排期器从最新确认的任务总需求中扣除其他已生效周的时间块，草稿不占用工时。工时排入比例只衡量计划覆盖度，不能据此判断学生是否完成。一个长时段允许连续拆块，所有块共用同一份时段容量，默认单块 15–120 分钟，时段保留 20% 缓冲。若没有可用容量，可以只启用截止提醒。
 
 ### 学习进度与按剩余工时重排（本次新增）
 
-「排期与学习进度」页面按北京时间周（周一至周日）读取已有排期；没有排期时可选择可用时间生成草稿，再点击「接受排期」。**只有 ACTIVE 排期能记录学习反馈**，草稿和未来时间块都不能提交。
+在「周计划」页面按北京时间周查看课表生成的周计划；生成草稿后点击「接受计划」生效。**只有 ACTIVE 排期能记录学习反馈**，草稿和未开始的时间块都不能提交。点击已开始的时间块可「记录进度」；已反馈且未完成的任务会在右侧「学习进度」出现「预览重排」，也可使用页面顶部的「未完成重排」。
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/schedules?week=YYYY-MM-DD` | 读取当前浏览器在该周的排期（无排期时返回 `schedule: null`）。 |
 | `GET /api/schedules/:id/progress` | 返回当前周时间块的反馈、任务跨周汇总和 `scheduleVersion / progressVersion`。 |
 | `PUT /api/schedules/:id/items/:itemId/progress` | 传入 `{scheduleVersion, revision, actualMinutes, remainingMinutes, status, confirmCompleted?, now?}`。`status` 为 `partial / done / skipped`，`actualMinutes` 为 0–1440 的整数，`remainingMinutes` 为 0–480；已完成剩余必须为 0，本次未做实际必须为 0。首次 `revision=0`，修改旧反馈时递增；同内容重提不会重复计入，旧版本返回 409。`confirmCompleted: true` 用于确认修改已完成任务。 |
-| `POST /api/schedules/:id/recover/preview` | 传入 `{scheduleVersion, progressVersion, taskId, remainingMinutes, now?}`。只读预览：保留未来已锁定块和未来已排时间，只计算还需追加的差额、将要移除并重排的目标任务未锁定未来块、缺口与风险，不修改排期。 |
-| `POST /api/schedules/:id/recover/confirm` | 同上请求体。确认后生成新版本、写入任务新的剩余工时需求；保留原排期历史；版本或进度版本变化返回 409。 |
+| `POST /api/schedules/:id/recover` | 在 main 的未完成重排接口基础上传入 `progressVersion`。只读预览：保留已有时间块并扣除未来已排时间，只为缺少的剩余工时追加时间块；不修改排期。学习进度已变化时返回 409 `PROGRESS_CONFLICT`，已完成任务返回 409 `TASK_COMPLETED`。 |
+| `POST /api/schedules/:id/recover/accept` | 传入相同参数和 `preview` 确认重排；确认时会校验计划版本、学习进度版本与任务完成状态，成功后生成新版本并保留原排期历史。 |
 
 - 每个时间块的 `actualMinutes` 填“这个块累计投入了多少”，不是“本次新增多少”；再次保存会覆盖该块旧反馈。修改已完成任务、或重排已完成任务时必须由前端显式确认。
 - **剩余工时**是“从现在起完成整个任务还需要投入的总分钟数”，包含已排在未来的时间块，不能简单用“计划时长 − 累计实际”推算。任务跨周汇总时，累计实际取所有 ACTIVE 排期的有效反馈之和，剩余工时和状态取“时间块结束时间最晚”的一条反馈；之后补改较早周的记录只增加累计实际，不会覆盖较晚周次的剩余工时。
@@ -104,7 +144,7 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 - 每个作业截止前 `1440`、`60` 分钟各一条（`deadline`）；
 - 每个已排时间块开始前 `10` 分钟一条（`task_start`）；
-- 通道顺序 `webpush → email → in_app`；`in_app` 永远保留在最后作为降级；
+- 新用户默认站内提醒，旧邮件网关模式保留 `webpush → email → in_app`。已有用户按保存的规则投递。`in_app` 永远保留在最后作为降级。
 - 默认不启用免打扰。设置后，`quietHours` 格式为 `{start:"22:00", end:"08:00", timeZone:"Asia/Shanghai"}`，原定触发时刻落入窗口会顺延；**真正领取/补发时若当前正处在此窗口，也会再次顺延到窗口结束**。结束时刻按 IANA 时区的真实本地时间计算，已覆盖夏令时春季前拨/秋季回拨，不会把墙上时钟分钟差直接当作 UTC 毫秒。
 
 - 截止提醒（`deadline`）按 `owner + assignmentId + 截止时间 + leadMinutes + 主通道` 去重，不包含排期 ID。同一份作业进入两个不同周的 ACTIVE 计划时，相同截止时间的同一提前量仍只有一条提醒。
@@ -153,7 +193,8 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `REMINDER_WEBPUSH_URL`、`REMINDER_WEBPUSH_TOKEN` | 未配置 | Web Push 网关地址与可选 Bearer Token |
-| `REMINDER_EMAIL_URL`、`REMINDER_EMAIL_TOKEN` | 未配置 | 邮件网关地址与可选 Bearer Token |
+| `QQ_SMTP_USER`、`QQ_SMTP_AUTH_CODE` | 未配置 | 系统发件邮箱与 QQ SMTP 授权码，API 和 Worker 共用 |
+| `REMINDER_EMAIL_URL`、`REMINDER_EMAIL_TOKEN` | 未配置 | 未启用 QQ SMTP 时兼容旧邮件网关与可选 Bearer Token，演示版不使用 |
 | `REMINDER_HTTP_TIMEOUT_MS` | `8000` | 单次通道超时 |
 | `REMINDER_MAX_ATTEMPTS` | `3` | 每个通道最大尝试次数 |
 | `REMINDER_RETRY_BASE_MS` | `1000` | 每次失败写 `next_attempt_at` 的指数退避基数；BullMQ 按该时间延迟 |
@@ -164,7 +205,7 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 Webhook 请求体为 `{type:"reminder.delivery", channel, attempt, idempotencyKey, reminder}`，其中 `reminder` 只含白名单字段 `id, kind, assignmentId, taskId, itemId, course, title, referenceAt, triggerAt, leadMinutes`。**不会发送 `owner`、`scheduler_owner` Cookie 值、排期 ID 或其他内部投递状态**。`Idempotency-Key` 请求头为 `reminderId:channel`；返回任意 2xx 视为通道接受，408/429/5xx 可重试，其余 4xx 视为该通道永久失败并转下一通道。
 
-当前 Web 界面覆盖导入与确认、排期生成与接受、学习进度记录和按剩余工时重排；提醒的后端规则、持久化、HTTP API 与 Worker 已补全，尚未新增提醒页面。应用内兜底数据可从 `GET /api/reminders` 读取；`in_app` 适配器接受后状态为 `FALLBACK_DELIVERED`。
+Web 提供作业导入、周计划、我的课表、提醒中心，以及周计划中的学习进度记录和按剩余工时重排。提醒中心可设置提前量、通道与免打扰，查看待提醒、已读、未读、静音和失败记录。已经发出的请求可以正常完成。如果投递期间关闭提醒或更换提前量，失败后只保留日志并停用旧实例。每次选择备用通道前，Worker 按设置、提醒的顺序加行锁，读取最新规则并在事务结束后调用网关。
 
 ## 验证
 
@@ -173,7 +214,7 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 70 项测试，其中 67 项通过、3 项 PostgreSQL 集成测试按环境跳过（未配置 `TEST_DATABASE_URL` 时）。新增学习进度/重排测试位于 `apps/api/progress.test.js` 与 `apps/api/progress.http.test.js`。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+默认 `npm test` 使用内存 PGlite，共 86 项测试，其中 83 项通过、3 项 PostgreSQL 集成测试按环境跳过（未配置 `TEST_DATABASE_URL` 时）。新增学习进度/重排测试位于 `apps/api/progress.test.js` 与 `apps/api/progress.http.test.js`。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
 PowerShell：
 
