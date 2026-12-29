@@ -7,6 +7,15 @@ import { listCompletedTaskKeys, listCompletedTasks } from './progress/history.js
 import { PgScheduleRepository } from './schedules/repository.js'
 import { ScheduleError } from './schedules/scheduler.js'
 import { ScheduleService } from './schedules/service.js'
+import { ruleBaselineMinutes } from './schedules/planner.js'
+
+test('历史样本仅用可信的原始规则基准，不重复放大个性化估时', () => {
+  const task = { estimateSource: 'personalized', estimateMin: 140, baseEstimateMin: 100 }
+  assert.equal(ruleBaselineMinutes(task), 100)
+  assert.equal(ruleBaselineMinutes({ ...task, baseEstimateMin: null }), null)
+  assert.equal(ruleBaselineMinutes({ ...task, estimateSource: 'provided' }), null)
+  assert.equal(ruleBaselineMinutes({ estimateSource: 'rules', estimateMin: 100 }), 100)
+})
 
 function buildInput({ twoTasks = false, oneSlot = false } = {}) {
   const tasks = twoTasks
@@ -134,7 +143,12 @@ async function expectCode(promise, code, statusCode = 409) {
 }
 
 test('学习反馈：累计投入、幂等重提、修改记录与完成任务汇总', async t => {
-  const { database, progressService, scheduleService, owner, draft, setClock } = await setup(t)
+  // 由服务端按字数生成 195 分钟的规则任务，不能依赖请求体自报来源。
+  const input = buildInput()
+  delete input.tasks
+  input.assignments[0].constraints = '不少于 5850 字'
+  const { database, progressService, scheduleService, owner, draft, setClock } = await setup(t, { input })
+  assert.equal(draft.estimates[0].source, 'rules')
   const [first, second] = draft.items
   assert.equal(first.minutes, 120)
   assert.equal(second.minutes, 75)
@@ -194,7 +208,7 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
     },
     {
       assignmentId: 'a1',
-      taskId: 't1',
+      taskId: first.taskId,
       course: '数据库系统',
       baseEstimateMin: 195,
       actualMinutes: 155,
@@ -207,7 +221,7 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
     scheduleService.recover(owner, draft.id, {
       version: 1,
       progressVersion: 3,
-      taskId: 't1',
+      taskId: first.taskId,
       remainingMinutes: 90,
     }),
     'TASK_COMPLETED',
@@ -336,6 +350,33 @@ test('学习反馈：输入校验、未开始时间块、版本冲突和用户�
   )
   const draftSummary = await progressService.get(draftOwner, draftRecord.id)
   assert.equal(draftSummary.items[0].feedback, null)
+})
+
+test('记录反馈与确认重排均先锁排期行，再写入或锁定任务版本', async t => {
+  const { database, progressService, scheduleService, owner, draft, setClock } = await setup(t)
+  const transaction = database.transaction.bind(database)
+  const locks = []
+  // PGlite 串行执行事务。观察实际发出的 SQL 顺序，避免把串行成功当作并发验证。
+  t.mock.method(database, 'transaction', callback => transaction(tx => callback({
+    query(sql, ...args) {
+      if (/FROM schedules\b.*FOR UPDATE/is.test(sql)) locks.push('schedule')
+      if (/INSERT INTO task_progress_versions\b/i.test(sql)) locks.push('task')
+      return tx.query(sql, ...args)
+    },
+  })))
+  setClock('2027-02-08T03:30:00.000Z')
+  const item = draft.items[0]
+  const feedback = await progressService.record(owner, draft.id, item.id, {
+    scheduleVersion: 1, revision: 0, actualMinutes: 70, remainingMinutes: 120, status: 'partial',
+  })
+  assert.deepEqual(locks, ['schedule', 'task'])
+  locks.length = 0
+  const request = {
+    version: 1, taskId: item.taskId, remainingMinutes: 120, progressVersion: feedback.progressVersion,
+  }
+  const preview = await scheduleService.recover(owner, draft.id, request)
+  await scheduleService.recover(owner, draft.id, { ...request, preview }, true)
+  assert.deepEqual(locks, ['schedule', 'task'])
 })
 
 test('按剩余工时重排：扣除未来已排时间，只追加差额，预览不改排期', async t => {
@@ -599,8 +640,9 @@ test('下周生成排期时不再把已完成任务排入', async t => {
     remainingMinutes: 0,
     status: 'done',
   })
-  const completed = await listCompletedTasks(database, owner)
-  assert.deepEqual(completed.map(task => task.taskId), ['t1'])
+  // 手填的 t1 声称来源为 rules，仍然只能用于过滤已完成任务。
+  assert.equal(draft.estimates[0].source, 'provided')
+  assert.deepEqual(await listCompletedTasks(database, owner), [])
   assert.deepEqual((await listCompletedTaskKeys(database, owner)).map(task => task.taskId), ['t1'])
 
   const input = buildInput({ twoTasks: true })

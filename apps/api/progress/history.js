@@ -1,4 +1,5 @@
 import { isUuid } from '../identity.js'
+import { ruleBaselineMinutes } from '../schedules/planner.js'
 import { rowToRecord } from '../schedules/repository.js'
 import { rowToProgress } from './repository.js'
 
@@ -39,22 +40,6 @@ function compareRows(a, b, itemsByBlock) {
     String(a.scheduleId ?? '').localeCompare(String(b.scheduleId ?? '')) ||
     String(a.itemId).localeCompare(String(b.itemId))
   )
-}
-
-/**
- * 个性化估时使用的规则基线。只有规则规划器产生的任务才有资格进入历史样本；
- * 手工估时（包括客户端自行携带的 baseEstimateMin）不能作为规则基准。
- */
-function baselineMinutes(task) {
-  if (task?.estimateSource !== 'rules') return null
-  if (Number.isInteger(task?.baseEstimateMin) && task.baseEstimateMin > 0) {
-    return task.baseEstimateMin
-  }
-  // 兼容还没写 baseEstimateMin 的历史规则任务。
-  if (Number.isInteger(task?.estimateMin) && task.estimateMin > 0) {
-    return task.estimateMin
-  }
-  return null
 }
 
 async function loadActiveProgress(db, owner, executor) {
@@ -103,8 +88,8 @@ function latestProgressByTask(activeRecords, rows) {
       const key = taskKey(task.assignmentId, task.id)
       const previous = taskMeta.get(key)
       // 优先保留带规则基准的任务元数据；如果没有规则基线也保留一份，
-      // 是否进入历史样本由 baselineMinutes 根据来源决定。
-      if (!previous || baselineMinutes(task) != null || baselineMinutes(previous) == null) {
+      // 是否进入历史样本由 ruleBaselineMinutes 根据来源决定。
+      if (!previous || ruleBaselineMinutes(task) != null || ruleBaselineMinutes(previous) == null) {
         taskMeta.set(key, task)
       }
     }
@@ -169,7 +154,7 @@ export async function listCompletedTasks(db, owner, executor = db) {
 
     const task = taskMeta.get(key)
     if (!task) continue
-    const baseline = baselineMinutes(task)
+    const baseline = ruleBaselineMinutes(task)
     if (baseline == null) continue
     const actualMinutes = related.reduce((sum, row) => sum + row.actualMinutes, 0)
     if (actualMinutes <= 0) continue

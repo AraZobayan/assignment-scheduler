@@ -111,6 +111,10 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
   assert.equal(created.statusCode, 201, created.body)
   const draft = created.json()
   assert.equal(draft.items.length, 2)
+  // 即使请求体声称是规则估时，也不能把手工输入写成可信历史基准。
+  assert.equal(draft.estimates[0].source, 'provided')
+  assert.equal(draft.estimates[0].basis, '手工估时')
+  assert.equal(draft.estimates[0].baseEstimateMin, null)
   const [first, second] = draft.items
 
   clock = new Date('2027-02-08T00:05:00.000Z')

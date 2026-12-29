@@ -363,7 +363,10 @@ export class ScheduleService {
         ...t,
         initialMin: undefined,
         demandVersion: undefined,
-        // 规则基准只能由服务端从规则来源保存，不能信任客户端为手工任务伪造。
+        // 只有服务端规划器生成的任务才有规则基准。手填分钟可以用于本次
+        // 排期，但来源、解释和基准不能由客户端指定，避免污染后续历史样本。
+        estimateSource: 'provided',
+        estimateBasis: '手工估时',
         baseEstimateMin: undefined,
       })) : input.tasks
     const workload = await this.workload(owner, week, nowMs, assignments, raw)

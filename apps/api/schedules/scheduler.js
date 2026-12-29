@@ -1,4 +1,4 @@
-import { planTasksForAssignments } from './planner.js'
+import { planTasksForAssignments, ruleBaselineMinutes } from './planner.js'
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
@@ -314,14 +314,7 @@ export function normalizeScheduleInput(input = {}) {
       raw.estimateBasis == null
         ? '调用方提供估时'
         : String(raw.estimateBasis).trim().slice(0, 500)
-    // 规则估时的原始基准单独保存：后续按剩余工时重排会调大 estimateMin，
-    // 但不能连带改掉完成统计所依赖的规则基线。没有基准的旧手工估时保持为空。
-    const baseEstimateMin =
-      estimateSource === 'rules'
-        ? (Number.isInteger(raw.baseEstimateMin) && raw.baseEstimateMin > 0
-          ? raw.baseEstimateMin
-          : estimateMin)
-        : null
+    const baseEstimateMin = ruleBaselineMinutes({ estimateSource, estimateMin, baseEstimateMin: raw.baseEstimateMin })
     tasks.push({
       id,
       assignmentId: assignment.id,

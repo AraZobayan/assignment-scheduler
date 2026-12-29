@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { parseEnv } from 'node:util'
 import { createServer } from 'vite'
 import { createApp } from './api/app.js'
+import { createDemoClock } from './demoClock.mjs'
 import { createQQMail, MailError } from './api/mail.js'
 import { openDatabase } from './api/database.js'
 import { normalizeWeek } from './api/schedules/scheduler.js'
@@ -28,13 +29,13 @@ const mailer = {
     return current.send(...args)
   },
 }
-// 仅演示用用例 06 会推进到“已开始”的模拟时间；其他场景和正式环境始终使用真实时钟。
-let demoNow = null
-const app = createApp({}, { database, demo: true, mailer, now: () => new Date(demoNow ?? Date.now()) })
+const sessions = new Map()
+const clock = createDemoClock(sessions)
+const app = createApp({}, { database, demo: true, mailer, now: clock.now })
+app.addHook('onRequest', clock.onRequest)
 const reminders = new ReminderService({ database, personalMail: true })
 const delivery = new DeliveryService({ database, notifiers: createHttpNotifiers({ env: {}, database, mailer }) })
 const dayOf = (week, day) => new Date(Date.parse(week) + day * 86400000).toISOString().slice(0, 10)
-const sessions = new Map()
 const classes = [
   [0, '08:30', '10:00', '数据库系统'],
   [0, '14:00', '15:40', '高等数学'],
@@ -62,17 +63,23 @@ app.post('/api/demo/start', async (req, reply) => {
   const kind = req.body?.kind
   if (!['plan', 'import', 'tight', 'notice', 'mail', 'progress'].includes(kind))
     return reply.code(400).send({ message: '未知场景' })
-  demoNow = null
   const week = dayOf(normalizeWeek(undefined, Date.now()), 7)
   const sunday = dayOf(week, 6)
   const owner = randomUUID()
   const cookie = 'scheduler_demo=' + owner
+  const state = { week, kind }
+  if (kind === 'progress') state.now = new Date(`${sunday}T08:50:00+08:00`).toISOString()
   async function call(url, payload, method = 'POST') {
-    const res = await app.inject({ method, url: '/api/' + url, headers: { cookie }, payload })
-    if (res.statusCode >= 400) throw new Error(res.body)
-    return res.json()
+    // 仅在准备样例的内部请求期间暴露临时时钟。场景全部创建成功后才保存会话。
+    if (state.now) sessions.set(owner, state)
+    try {
+      const res = await app.inject({ method, url: '/api/' + url, headers: { cookie }, payload })
+      if (res.statusCode >= 400) throw new Error(res.body)
+      return res.json()
+    } finally {
+      sessions.delete(owner)
+    }
   }
-  if (kind === 'progress') demoNow = new Date(`${sunday}T08:50:00+08:00`)
   await call(
     'timetable',
     { version: 0, classes, study: kind === 'tight' ? study.slice(0, 1) : study },
@@ -89,12 +96,11 @@ app.post('/api/demo/start', async (req, reply) => {
       fields: {
         course: '数据库系统',
         title: 'SQL 查询优化',
-        deliverable: '实验报告',
+        deliverable: '分析报告',
+        constraints: '10页',
         deadline_at: sunday + 'T21:00',
       },
     })
-    const { assignments } = await call('assignments', undefined, 'GET')
-    const assignment = assignments.find(item => item.status === 'confirmed')
     const draft = await call('schedules', {
       week,
       availability: [
@@ -103,22 +109,10 @@ app.post('/api/demo/start', async (req, reply) => {
         { id: 'progress-3', start: sunday + 'T11:00', end: sunday + 'T12:00', confidence: 'confirmed', source: 'self', kind: 'block' },
       ],
       preferences: { minChunk: 15, maxChunk: 60, bufferRatio: 0 },
-      tasks: [{
-        id: 'progress-task',
-        assignmentId: assignment.id,
-        course: assignment.course,
-        title: assignment.title,
-        estimateMin: 100,
-        remainingMin: 100,
-        risk: 'normal',
-        estimateSource: 'rules',
-        estimateBasis: '规则估算',
-        baseEstimateMin: 100,
-      }],
     })
     const firstBlock = [...draft.items].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))[0]
     await call('schedules/' + draft.id + '/accept', { version: draft.version })
-    demoNow = new Date(`${sunday}T10:10:00+08:00`)
+    state.now = new Date(`${sunday}T10:10:00+08:00`).toISOString()
     await call('schedules/' + draft.id + '/items/' + firstBlock.id + '/progress', {
       scheduleVersion: draft.version,
       revision: 0,
@@ -145,7 +139,6 @@ app.post('/api/demo/start', async (req, reply) => {
       await tick()
     }
   }
-  const state = { week, kind, ...(kind === 'progress' ? { now: demoNow.toISOString() } : {}) }
   // 更换场景后旧的演示身份不应继续发送邮件。
   if (sessions.delete(req.owner)) {
     await database.query('DELETE FROM user_profiles WHERE owner_id = $1', [req.owner])
