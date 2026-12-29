@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { expandWeek } from './timetable.js'
-import { sameWorkload, weeklyWorkload } from './workload.js'
+import { recoveryDemand, sameWorkload, weeklyWorkload } from './workload.js'
 import { explainItems, compareVersions } from './analysis.js'
 import {
   ScheduleError,
@@ -198,6 +198,7 @@ function storedInput(normalized, workloadTasks = []) {
       estimateMin: task.estimateMin,
       remainingMin: task.remainingMin,
       initialMin: initial.get(task.id) ?? task.remainingMin,
+      demandVersion: task.demandVersion,
       risk: task.risk,
       estimateSource: task.estimateSource,
       estimateBasis: task.estimateBasis,
@@ -331,7 +332,7 @@ export class ScheduleService {
     const week = normalizeWeek(input.week, nowMs)
     // initialMin 只从服务端留存的任务读取。
     const raw = Array.isArray(input.tasks)
-      ? input.tasks.map(t => t && ({ ...t, initialMin: undefined })) : input.tasks
+      ? input.tasks.map(t => t && ({ ...t, initialMin: undefined, demandVersion: undefined })) : input.tasks
     const workload = await this.workload(owner, week, nowMs, assignments, raw)
     if (!workload.assignments.length) {
       throw new ScheduleError('NO_WEEK_WORK', '本周没有待排作业。请检查截止日期或其他周的生效计划。', 422)
@@ -660,22 +661,10 @@ export class ScheduleService {
     requireVersion(record, body.version)
     if (record.status !== 'ACTIVE') throw new ScheduleError('NOT_ACTIVE', '请使用草稿的重新排期功能。', 409)
     const now = this.clockNowMs()
-    const nowIso = new Date(now).toISOString()
     const covered = record.input.assignments.map(a => a.id)
     const workload = await this.workload(owner, record.week, now, assignments.filter(a => !covered.includes(a.id)))
     if (!workload.tasks.length) throw new ScheduleError('NO_NEW_WORK', '没有可补排的新作业，请刷新周计划。', 409)
-    const profile = await this.timetable?.(owner) ?? { version: 0, study: [], classes: [] }
-    const weekly = expandWeek(profile, record.week)
-    const extraBlocks = record.input.extraBlocks ?? []
-    const input = {
-      week: record.week, now: Math.ceil(now / MINUTE_MS) * MINUTE_MS,
-      assignments: workload.assignments, tasks: workload.tasks,
-      preferences: record.input.preferences,
-      availability: record.input.useStudyTemplate ? weekly.availability : record.input.availability,
-      blocked: [...extraBlocks, ...weekly.blocked],
-    }
-    const planned = generatePlan(input, { reserved: record.current.items })
-    const addition = storedInput(normalizeScheduleInput(input), workload.tasks)
+    const { profile, input, planned, addition } = await this.planAddition(record, now, workload)
     const preview = {
       version: record.version, timetableVersion: profile.version,
       assignmentIds: addition.assignments.map(a => a.id),
@@ -692,24 +681,98 @@ export class ScheduleService {
       tasks: [...record.input.tasks, ...addition.tasks],
       plannedAt: new Date(input.now).toISOString(),
     }
+    return this.commitAddition(record, planned, now, 'supplement', covered)
+  }
+
+  async recover(owner, id, body, confirm = false) {
+    const record = await this.repository.get(id)
+    if (!record || record.owner !== owner) throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到周计划', 404)
+    requireVersion(record, body.version)
+    if (record.status !== 'ACTIVE') throw new ScheduleError('NOT_ACTIVE', '请先接受周计划。', 409)
+    const { taskId, remainingMinutes } = body
+    const task = record.input.tasks.find(t => t.id === taskId)
+    if (!task) throw new ScheduleError('TASK_NOT_FOUND', '任务不在本周计划中。', 404)
+    if (!Number.isInteger(remainingMinutes) || remainingMinutes < 1 || remainingMinutes > 480) {
+      throw new ScheduleError('VALIDATION_ERROR', '还需时间应为 1–480 分钟的整数。', 400)
+    }
+    const assignment = record.input.assignments.find(a => a.id === task.assignmentId)
+    const original = record.current.items
+    const demandAt = async (now, tx) => {
+      if (Date.parse(assignment.dueAt) <= now) throw new ScheduleError('PAST_DUE', '作业已截止，无法重排。', 409)
+      const other = await this.repository.otherActive(owner, record.week, tx)
+      return recoveryDemand(task, original, other, now, remainingMinutes)
+    }
+    const now = this.clockNowMs()
+    const demand = await demandAt(now)
+    const { extraMinutes, previousGap, initialMin, remainingMin, demandVersion } = demand
+    const { profile, input, planned, addition } = await this.planAddition(record, now, {
+      assignments: [assignment],
+      tasks: [{ ...task, estimateMin: Math.max(5, extraMinutes), remainingMin: extraMinutes, initialMin: extraMinutes }],
+    })
+    const preview = {
+      version: record.version, timetableVersion: profile.version, taskId, remainingMinutes,
+      futureMinutes: demand.futureMinutes, extraMinutes, previousGap, demandVersion,
+      items: planned.items, gaps: planned.gaps, summary: planned.summary,
+      changed: planned.items.length > 0 || extraMinutes !== previousGap,
+    }
+    if (!confirm) return preview
+    if (!isDeepStrictEqual(body.preview, preview)) {
+      throw new ScheduleError('PREVIEW_CHANGED', '排期或剩余需求有变化，请重新预览。', 409)
+    }
+    if (!preview.changed) throw new ScheduleError('NO_CHANGE', '没有可确认的变更。', 409)
+    archiveInput(record)
+    record.input = {
+      ...record.input, availability: addition.availability, blocked: addition.blocked,
+      timetableVersion: profile.version, plannedAt: new Date(input.now).toISOString(),
+      tasks: record.input.tasks.map(t => t === task ? { ...t, initialMin, remainingMin, demandVersion } : t),
+    }
+    // 取得用户行锁后，再检查其他周是否已经接手了同一任务。
+    const validate = async tx => {
+      const current = this.clockNowMs()
+      if (!isDeepStrictEqual(demand, await demandAt(current, tx)) ||
+          planned.items.some(item => Date.parse(item.start) < current)) {
+        throw new ScheduleError('PREVIEW_CHANGED', '可用时间已变化，请刷新后重新预览。', 409)
+      }
+    }
+    return this.commitAddition(record, planned, now, 'recover', [], validate)
+  }
+
+  async planAddition(record, now, workload) {
+    const profile = await this.timetable?.(record.owner) ?? { version: 0, study: [], classes: [] }
+    const weekly = expandWeek(profile, record.week)
+    const extraBlocks = record.input.extraBlocks ?? []
+    const input = {
+      week: record.week, now: Math.ceil(now / MINUTE_MS) * MINUTE_MS,
+      assignments: workload.assignments, tasks: workload.tasks,
+      preferences: record.input.preferences,
+      availability: record.input.useStudyTemplate ? weekly.availability : record.input.availability,
+      blocked: [...extraBlocks, ...weekly.blocked],
+    }
+    const planned = generatePlan(input, { reserved: record.current.items })
+    const addition = storedInput(normalizeScheduleInput(input), workload.tasks)
+    return { profile, input, planned, addition }
+  }
+
+  async commitAddition(record, planned, now, operation, covered, validate) {
     const items = [...record.current.items, ...planned.items].sort((a, b) => a.start.localeCompare(b.start))
     const { tasks } = normalizeScheduleInput({ ...record.input, now })
     record.version += 1
     record.current = {
-      version: record.version, createdAt: nowIso, operation: 'supplement', items,
+      version: record.version, createdAt: new Date(now).toISOString(), operation, items,
       ...summarizeSchedule({ tasks, items, nowMs: now }),
     }
     record.history.push(record.current)
-    return this.activate(record, now, covered)
+    return this.activate(record, now, covered, validate)
   }
 
-  async activate(record, nowMs, covered = null) {
+  async activate(record, nowMs, covered = null, validateRecovery) {
     const { owner, id } = record
     const nowIso = new Date(nowMs).toISOString()
     const supplement = covered !== null
     // 外部作业源不能占用本地数据库事务。内置存储在取得用户行锁后再读取。
     const external = this.listAssignments ? await this.readConfirmed(owner) : null
     const validate = async tx => {
+      if (validateRecovery) return validateRecovery(tx)
       const assignments = external ?? await this.readConfirmed?.(owner, tx) ?? record.input.assignments
       const pending = assignments.filter(a => !covered?.includes(a.id))
       const stored = record.input.tasks.filter(t => !covered?.includes(t.assignmentId))

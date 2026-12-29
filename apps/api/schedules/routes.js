@@ -197,6 +197,15 @@ export async function scheduleRoutes(app, options = {}) {
   })
 
   for (const confirm of [false, true]) {
+    app.post('/api/schedules/:id/recover' + (confirm ? '/accept' : ''), async (request, reply) => {
+      try {
+        if (!isUuid(request.params.id)) throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到周计划', 404)
+        return reply.send(await service.recover(ownerOf(request), request.params.id, request.body ?? {}, confirm))
+      } catch (error) {
+        return sendError(app, reply, error)
+      }
+    })
+
     app.post('/api/schedules/:id/supplement' + (confirm ? '/accept' : ''), async (request, reply) => {
       try {
         const owner = ownerOf(request)

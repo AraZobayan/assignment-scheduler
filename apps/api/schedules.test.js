@@ -18,6 +18,44 @@ function ms(value) {
 
 const confirmedSampleAssignments = async () => cloneSampleInput().assignments
 
+test('未完成重排保留锁定块和其他任务，部分排入受缓冲限制，并发确认只发布一次', async () => {
+  const repository = new MemoryScheduleRepository()
+  const service = new ScheduleService({
+    repository, now: () => new Date('2030-01-07T00:00Z'),
+    listAssignments: async () => [
+      { id: 'a', title: '原型', course: '设计', status: 'confirmed', dueAt: '2030-01-07T20:00' },
+    ],
+  })
+  const input = {
+    week: '2030-01-07',
+    availability: [{ start: '2030-01-07T09:00', end: '2030-01-07T11:30', confidence: 'confirmed' }],
+    tasks: ['t1', 't2'].map(id => ({ id, assignmentId: 'a', estimateMin: 40 })),
+  }
+  await assert.rejects(service.generate('user', {
+    ...input, tasks: [{ ...input.tasks[0], demandVersion: 1, initialMin: 900, remainingMin: 900 }],
+  }), { code: 'VALIDATION_ERROR' })
+  const plan = await service.generate('user', input)
+  const { id } = plan
+  await service.patch('user', id, { version: 1, actions: [{ type: 'lock', itemId: plan.items[0].id }] })
+  const active = await service.accept('user', id, { version: 2 })
+  const body = { version: 2, taskId: 't1', remainingMinutes: 130 }
+  const preview = await service.recover('user', id, body)
+  assert.equal(preview.futureMinutes, 40)
+  assert.equal(preview.summary.scheduledMinutes, 40)
+  assert.equal(preview.summary.unscheduledMinutes, 50)
+  assert.equal(repository.outbox.length, 1)
+  const accept = () => service.recover('user', id, { ...body, preview }, true)
+  const results = await Promise.allSettled([accept(), accept()])
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+  assert.equal(results.find(r => r.status === 'rejected').reason.code, 'VERSION_CONFLICT')
+  const next = await service.get('user', id)
+  assert.deepEqual(next.items.slice(0, 2), active.items)
+  assertNoOverlap(next.items)
+  assert.equal(next.summary.scheduledMinutes, 120)
+  assert.equal(next.gaps[0].remainingMinutes, 50)
+  assert.equal(repository.outbox.length, 2)
+})
+
 test('同一任务连续拆块，尽量不留下小于最短块的尾数，也不挤占缓冲', () => {
   const slot = (start, end) => ({
     start: '2030-01-07T' + start, end: '2030-01-07T' + end, confidence: 'confirmed',

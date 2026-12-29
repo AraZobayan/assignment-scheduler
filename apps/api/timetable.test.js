@@ -18,8 +18,8 @@ test('周课表在北京时间跨年展开，周日无偏移', () => {
   assert.equal(blocked[0].start, '2027-01-03T08:30+08:00')
 })
 
-async function session(t) {
-  const app = createApp({}, { now: () => new Date(week + 'T00:00Z') })
+async function session(t, now = () => new Date(week + 'T00:00Z')) {
+  const app = createApp({}, { now })
   t.after(() => app.close())
   const cookie = (await app.inject('/api/assignments')).headers['set-cookie'].split(';')[0]
   async function request(path, method = 'GET', payload, expected = 200, identity = cookie) {
@@ -52,6 +52,81 @@ async function session(t) {
   await add('首页原型')
   return { request, add }
 }
+
+test('未完成重排先预览再生效，保留原块与历史，拒绝篡改、重复确认和过期任务', async t => {
+  let clock = week + 'T00:00Z'
+  const { request } = await session(t, () => new Date(clock))
+  const plan = await request('schedules', 'POST', { week }, 201)
+  const path = 'schedules/' + plan.id
+  const url = path + '/recover'
+  const body = { version: 1, taskId: plan.estimates[0].taskId, remainingMinutes: 90 }
+  await request(url, 'POST', body, 409)
+  await request(path + '/accept', 'POST', { version: 1 })
+  await request(url, 'POST', body, 404, 'other=user')
+  for (const remainingMinutes of [0, -5, 481, 1.5, '10']) {
+    await request(url, 'POST', { ...body, remainingMinutes }, 400)
+  }
+  const covered = await request(url, 'POST', body)
+  assert.equal(covered.futureMinutes, 100)
+  assert.equal(covered.changed, false)
+  await request(url + '/accept', 'POST', { ...body, preview: covered }, 409)
+  clock = week + 'T03:00Z'
+  const ongoing = await request(url, 'POST', body)
+  assert.equal(ongoing.futureMinutes, 40)
+  assert.equal(ongoing.extraMinutes, 50)
+  clock = week + 'T04:20Z'
+  const noRoom = await request(url, 'POST', body)
+  assert.equal(noRoom.summary.unscheduledMinutes, 90)
+  await request('timetable', 'PUT', { ...profile, version: 1,
+    study: [...profile.study, { day: 1, start: '18:30', end: '21:00' }] })
+  await request(url + '/accept', 'POST', { ...body, preview: noRoom }, 409)
+  const preview = await request(url, 'POST', body)
+  assert.equal(preview.futureMinutes, 0)
+  assert.equal(preview.summary.scheduledMinutes, 90)
+  assert.equal(preview.items[0].start, '2030-01-08T10:30:00.000Z')
+  await request(url + '/accept', 'POST', { ...body, preview: { ...preview, items: [] } }, 409)
+  assert.equal((await request(path)).version, 1)
+  const next = await request(url + '/accept', 'POST', { ...body, preview })
+  assert.equal(next.comparison.operation, 'recover')
+  assert.equal(next.version, 2)
+  assert.deepEqual(next.items, [...plan.items, ...preview.items])
+  assert.equal(next.estimates[0].estimateMin, 100)
+  assert.equal(next.summary.unscheduledMinutes, 0)
+  assert.deepEqual((await request(path + '?version=1')).estimates, plan.estimates)
+  await request(url + '/accept', 'POST', { ...body, preview }, 409)
+  assert.equal((await request(url, 'POST', { ...body, version: 2 })).changed, false)
+  clock = '2030-01-16T12:00Z'
+  assert.equal((await request(url, 'POST', { ...body, version: 2 }, 409)).code, 'PAST_DUE')
+})
+
+test('跨周承接未完成缺口，累计计划可超过初始估时，旧预览不能重复追加', async t => {
+  let clock = week + 'T00:00Z'
+  const { request } = await session(t, () => new Date(clock))
+  const plan = await request('schedules', 'POST', { week }, 201)
+  const path = 'schedules/' + plan.id
+  const url = path + '/recover'
+  await request(path + '/accept', 'POST', { version: 1 })
+  clock = week + 'T04:20Z'
+  const body = { version: 1, taskId: plan.estimates[0].taskId, remainingMinutes: 480 }
+  const preview = await request(url, 'POST', body)
+  const next = await request(url + '/accept', 'POST', { ...body, preview })
+  assert.equal(next.summary.unscheduledMinutes, 480)
+  assert.equal(next.estimates[0].remainingMin, 580)
+  body.version = 2
+  body.remainingMinutes = 150
+  const stale = await request(url, 'POST', body)
+  const later = await request('schedules', 'POST', { week: '2030-01-14' }, 201)
+  assert.equal(later.estimates[0].remainingMin, 480)
+  await request('schedules/' + later.id + '/accept', 'POST', { version: 1 })
+  await request(url + '/accept', 'POST', { ...body, preview: stale }, 409)
+  const current = await request(url, 'POST', body)
+  assert.equal(current.futureMinutes, 108)
+  assert.equal(current.extraMinutes, 42)
+  await request(url + '/accept', 'POST', { ...body, preview: current })
+  for (const w of [week, '2030-01-14']) {
+    assert.equal((await request('schedules?week=' + w)).currentGaps[0].remainingMinutes, 42)
+  }
+})
 
 test('排期依据展示容量来源，历史版本保留课表、任务和锁定状态', async t => {
   const { request, add } = await session(t)

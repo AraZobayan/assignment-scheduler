@@ -86,6 +86,7 @@ export function Comparison({ plan, select }: { plan: Plan; select: (block: Block
       </table>
       <p className="muted">
         {prior.operation === 'supplement' ? '每版按当时的总需求计算比例。补排保留原有时间块。'
+          : prior.operation === 'recover' ? '已按剩余工时更新计划，原有时间块全部保留。计划分钟包含已过去的安排，不代表实际用时。'
           : prior.operation === 'replan' ? '重排保留锁定块。点击当前时间块查看排期依据。'
             : '本次手动调整的时间块'}
       </p>
@@ -108,6 +109,15 @@ export function Comparison({ plan, select }: { plan: Plan; select: (block: Block
 export function SupplementDetails({ preview }: { preview: Preview }) {
   return (
     <>
+      <AddedBlocks preview={preview} />
+      <p className="muted">确认后生成 V{preview.version + 1}，按提醒设置同步新作业的截止时间和已排入的时间块。</p>
+    </>
+  )
+}
+
+export function AddedBlocks({ preview }: { preview: Pick<Plan, 'items' | 'gaps' | 'summary'> }) {
+  return (
+    <>
       <p>原有时间块保持不变。可新增 {preview.items.length} 个时间块，共 {preview.summary.scheduledMinutes} 分钟。</p>
       {preview.items.map(b => (
         <div className="changeRow" key={b.id}>
@@ -119,9 +129,8 @@ export function SupplementDetails({ preview }: { preview: Preview }) {
         <p className="banner" key={g.taskId}>{g.title} 仍有 {g.remainingMinutes} 分钟未排入</p>
       ))}
       {preview.gaps.length > 0 && (
-        <p>截止前剩余容量不足。确认后本周无法再次补排这些作业，可先调整自习时段再预览。</p>
+        <p>当前可用时段无法容纳全部需求。可调整自习时段后再预览，或在截止前的其他周安排缺口。</p>
       )}
-      <p className="muted">确认后生成 V{preview.version + 1}，按提醒设置同步新作业的截止时间和已排入的时间块。</p>
     </>
   )
 }

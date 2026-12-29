@@ -15,7 +15,10 @@ export function weeklyWorkload({ week, now, assignments, tasks, otherPlans }) {
     for (const task of plan.tasks) {
       if (!ids.has(task.assignmentId)) continue
       if (!previous.has(task.assignmentId)) previous.set(task.assignmentId, new Map())
-      previous.get(task.assignmentId).set(task.id, task)
+      const group = previous.get(task.assignmentId)
+      if (!group.has(task.id) || (group.get(task.id).demandVersion ?? 0) < (task.demandVersion ?? 0)) {
+        group.set(task.id, task)
+      }
     }
     for (const item of plan.items) {
       if (!ids.has(item.assignmentId)) continue
@@ -24,6 +27,12 @@ export function weeklyWorkload({ week, now, assignments, tasks, otherPlans }) {
     }
   }
   // 已生效的拆解优先，避免换一组任务编号后重复分配同一份作业。
+  for (const task of tasks ?? []) {
+    const group = previous.get(task?.assignmentId)
+    if (group?.has(task.id) && (task.demandVersion ?? 0) > (group.get(task.id).demandVersion ?? 0)) {
+      group.set(task.id, task)
+    }
+  }
   const known = new Set(assignments.map(a => a.id))
   const base = tasks?.filter(t => !known.has(t?.assignmentId) ||
     (ids.has(t.assignmentId) && !previous.has(t.assignmentId))) ?? []
@@ -55,6 +64,32 @@ export function sameWorkload(stored, latest) {
   const current = new Map(latest.tasks.map(t => [t.id, t]))
   return current.size === stored.length && stored.every(t => {
     const match = current.get(t.id)
-    return match?.assignmentId === t.assignmentId && match.remainingMin === t.remainingMin
+    return match?.assignmentId === t.assignmentId && match.remainingMin === t.remainingMin &&
+      (match.demandVersion ?? 0) === (t.demandVersion ?? 0)
   })
+}
+
+// 过去的计划分钟不代表实际投入。新版总需求 = 所有保留块 + 尚无时间覆盖的需求。
+export function recoveryDemand(task, items, otherPlans, now, remainingMinutes) {
+  const matches = t => t.id === task.id && t.assignmentId === task.assignmentId
+  let latest = task
+  let booked = 0
+  let local = 0
+  let futureMinutes = 0
+  for (const plan of [{ tasks: [task], items }, ...otherPlans]) {
+    const candidate = plan.tasks.find(matches)
+    if (!candidate) continue
+    if ((candidate.demandVersion ?? 0) > (latest.demandVersion ?? 0)) latest = candidate
+    for (const item of plan.items) {
+      if (item.taskId !== task.id || item.assignmentId !== task.assignmentId) continue
+      booked += item.minutes
+      if (plan.items === items) local += item.minutes
+      const left = Math.floor((Date.parse(item.end) - now) / 60000)
+      futureMinutes += Math.max(0, Math.min(item.minutes, left))
+    }
+  }
+  const extraMinutes = Math.max(0, remainingMinutes - futureMinutes)
+  const previousGap = Math.max(0, (latest.initialMin ?? latest.remainingMin) - booked)
+  return { futureMinutes, extraMinutes, previousGap, initialMin: booked + extraMinutes,
+    remainingMin: local + extraMinutes, demandVersion: (latest.demandVersion ?? 0) + 1 }
 }

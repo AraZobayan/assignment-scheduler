@@ -21,6 +21,7 @@ import {
   CalendarDays,
 } from 'lucide-react'
 import { api, type ApiError } from './api'
+import { RecoveryDialog } from './RecoveryDialog'
 import { CompareButton, Comparison, DecisionPanel, SupplementDetails, changeLabels, coverage } from './PlanInsights'
 import {
   type Assignment,
@@ -67,7 +68,8 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const [deadlines, setDeadlines] = useState<Assignment[]>([])
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
-  const [popup, setPopup] = useState<'accept' | 'done' | 'compare' | 'supplement' | 'deadlines' | Assignment | Block>()
+  const [popup, setPopup] = useState<'accept' | 'done' | 'compare' | 'supplement' | 'recover' | 'deadlines' | Assignment | Block>()
+  const [recovery, setRecovery] = useState<{ taskId?: string; remainingMinutes?: number }>({})
   const [move, setMove] = useState('')
   const [version, setVersion] = useState(0)
   const [showStudy, setStudy] = useState(false)
@@ -130,6 +132,11 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   }, [week, version])
   function showPlan(schedule: Plan) {
     setContext(previous => previous && { ...previous, schedule, currentGaps: undefined })
+  }
+  function openRecovery(taskId?: string, remainingMinutes?: number) {
+    setRecovery({ taskId, remainingMinutes })
+    setPopup('recover')
+    setError('')
   }
   async function execute(mode: 'plan' | 'accept' | 'edit', action?: object) {
     setBusy(true)
@@ -223,10 +230,16 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
             导入作业
           </button>
           {active ? (
-            <button className="primary" onClick={() => go('reminders')}>
-              <Bell />
-              查看提醒
-            </button>
+            <>
+              <button className="outline" onClick={() => go('reminders')}>
+                <Bell />
+                查看提醒
+              </button>
+              <button className="primary" disabled={busy || !plan.estimates.length} onClick={() => openRecovery()}>
+                <RotateCw />
+                未完成重排
+              </button>
+            </>
           ) : (
             <>
               <button
@@ -535,6 +548,16 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
           )}
         </aside>
       </div>
+      {popup === 'recover' && plan && (
+        <RecoveryDialog plan={plan} assignments={confirmed} initial={recovery} close={close}
+          reload={() => { close(); setVersion(v => v + 1) }}
+          accepted={next => {
+            showPlan(next)
+            setVersion(v => v + 1)
+            setPopup('compare')
+            void refresh()
+          }} />
+      )}
       {popup === 'deadlines' && (
         <Modal title="当天截止的作业" close={close}>
           {deadlines.map(a => <button className="case" key={a.id} onClick={() => detail(a)}>
@@ -565,7 +588,7 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
           <p>
             {items.length ? '将固定 ' + dateLabel(week) + ' 起的 ' + items.length + ' 个作业时间块。'
               : '本周暂无可排入的时间块，仅启用作业截止提醒。'}
-            生效后可补排新作业，已有作业的安排不可修改。
+            生效后保留已有时间块，仍可补排新作业，或为未完成任务追加时间。
           </p>
           {missing > 0 && <p className="banner">仍有 {duration(missing)} 未排入。</p>}
           {err}
@@ -597,6 +620,11 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
               {popup.course} · {when(popup.start)}–{time(popup.end)} · {duration(popup.minutes)}
             </p>
             {plan && <DecisionPanel plan={plan} block={popup} />}
+            {active && <div className="actions">
+              <button className="primary" disabled={busy} onClick={() => openRecovery(popup.taskId)}>
+                <RotateCw />还没完成，重新安排
+              </button>
+            </div>}
             {profile.classes
               .filter((c) => days[c.day] === day(popup.start) && c.end === time(popup.start))
               .map((c) => (

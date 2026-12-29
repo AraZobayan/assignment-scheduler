@@ -71,7 +71,7 @@ export type Plan = {
   decisions: Record<string, Decision | null>
   comparison: {
     version: number
-    operation: 'edit' | 'replan' | 'supplement'
+    operation: 'edit' | 'replan' | 'supplement' | 'recover'
     summary: Summary
     changes: { kind: ChangeKind; before: Block | null; after: Block | null }[]
   } | null
@@ -151,7 +151,10 @@ export function Modal({
     <dialog
       ref={ref}
       aria-label={title}
-      onCancel={close}
+      onCancel={event => {
+        event.preventDefault()
+        close()
+      }}
       onClick={(e) => {
         if (e.target === ref.current && e.clientX) {
           const r = ref.current.getBoundingClientRect()

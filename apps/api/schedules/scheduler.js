@@ -294,10 +294,13 @@ export function normalizeScheduleInput(input = {}) {
       throw validationError('任务估时需为 5–480 分钟的整数', { taskId: id })
     }
     const remainingMin = raw.remainingMin ?? estimateMin
+    // 学生确认的追加需求可以超过最初估时。版本和总量只来自服务端快照。
+    const demandVersion = Number.isSafeInteger(raw.demandVersion) && raw.demandVersion > 0 ? raw.demandVersion : 0
+    const limit = demandVersion && Number.isSafeInteger(raw.initialMin) ? raw.initialMin : estimateMin
     if (
       !Number.isInteger(remainingMin) ||
       remainingMin < 0 ||
-      remainingMin > estimateMin
+      remainingMin > limit
     ) {
       throw validationError('任务剩余工时需为 0–估时 的整数', { taskId: id })
     }
@@ -319,6 +322,7 @@ export function normalizeScheduleInput(input = {}) {
       dueAtMs: assignment.dueAtMs,
       estimateMin,
       remainingMin,
+      demandVersion,
       risk,
       estimateSource,
       estimateBasis,
@@ -820,7 +824,7 @@ export function generatePlan(input = {}, { reserved = [] } = {}) {
         const startMs = slot.cursorMs
         const endMs = startMs + take * MINUTE_MS
         items.push({
-          id: uniqueItemId(`item-${task.id}-${startMs}`, items),
+          id: uniqueItemId(`item-${task.id}-${startMs}`, reserved.length ? [...reserved, ...items] : items),
           taskId: task.id,
           assignmentId: task.assignmentId,
           course: task.course,
