@@ -21,7 +21,7 @@ npm run dev:api
 npm run dev:web
 ```
 
-打开 http://localhost:5173，点击「填入示例 → 解析说明」，修改作业名称后点「确认入库」。默认使用 **同一个 PGlite 实例**同时保存导入记录、排期草稿和提醒设置，数据目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离；导入、排期和提醒接口共用该身份。
+打开 http://localhost:5173，点击「填入示例 → 解析说明」，修改作业名称后点「确认入库」。页面顶部可切换到「排期与学习进度」：可按周生成、接受排期，接受后在已开始的时间块记录学习进度，并按剩余工时预览、确认重排。默认使用 **同一个 PGlite 实例**同时保存导入记录、排期草稿、学习反馈和提醒设置，数据目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离；导入、排期、进度和提醒接口共用该身份。完整演示步骤见 [学习进度与重排使用指南](docs/学习进度与重排使用指南.md)。
 
 ### 完整提醒链路（PostgreSQL 16 + Redis 7 + Worker）
 
@@ -80,6 +80,23 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 | `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一版本并发接受**恰好一个 200**，其余为 409：先到者成功后，后续请求为 `SCHEDULE_ALREADY_ACCEPTED`；期间被 PATCH 改了版本则为 `VERSION_CONFLICT`。不再把重复接受当成幂等成功。 |
 
 接受时，`status: DRAFT → ACTIVE` 与唯一一条 `schedule.accepted` Outbox 事件在同一数据库事务提交。PATCH 使用数据库层乐观锁，先开始的旧编辑不能在接受成功后把状态覆盖回草稿。
+
+### 学习进度与按剩余工时重排（本次新增）
+
+「排期与学习进度」页面按北京时间周（周一至周日）读取已有排期；没有排期时可选择可用时间生成草稿，再点击「接受排期」。**只有 ACTIVE 排期能记录学习反馈**，草稿和未来时间块都不能提交。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/schedules?week=YYYY-MM-DD` | 读取当前浏览器在该周的排期（无排期时返回 `schedule: null`）。 |
+| `GET /api/schedules/:id/progress` | 返回当前周时间块的反馈、任务跨周汇总和 `scheduleVersion / progressVersion`。 |
+| `PUT /api/schedules/:id/items/:itemId/progress` | 传入 `{scheduleVersion, revision, actualMinutes, remainingMinutes, status, confirmCompleted?, now?}`。`status` 为 `partial / done / skipped`，`actualMinutes` 为 0–1440 的整数，`remainingMinutes` 为 0–480；已完成剩余必须为 0，本次未做实际必须为 0。首次 `revision=0`，修改旧反馈时递增；同内容重提不会重复计入，旧版本返回 409。`confirmCompleted: true` 用于确认修改已完成任务。 |
+| `POST /api/schedules/:id/recover/preview` | 传入 `{scheduleVersion, progressVersion, taskId, remainingMinutes, now?}`。只读预览：保留未来已锁定块和未来已排时间，只计算还需追加的差额、将要移除并重排的目标任务未锁定未来块、缺口与风险，不修改排期。 |
+| `POST /api/schedules/:id/recover/confirm` | 同上请求体。确认后生成新版本、写入任务新的剩余工时需求；保留原排期历史；版本或进度版本变化返回 409。 |
+
+- 每个时间块的 `actualMinutes` 填“这个块累计投入了多少”，不是“本次新增多少”；再次保存会覆盖该块旧反馈。修改已完成任务、或重排已完成任务时必须由前端显式确认。
+- **剩余工时**是“从现在起完成整个任务还需要投入的总分钟数”，包含已排在未来的时间块，不能简单用“计划时长 − 累计实际”推算。任务跨周汇总时，累计实际取所有 ACTIVE 排期的有效反馈之和，剩余工时和状态取“时间块结束时间最晚”的一条反馈；之后补改较早周的记录只增加累计实际，不会覆盖较晚周次的剩余工时。
+- `apps/api/progress/history.js` 暴露 `listCompletedTasks(db, owner)` 供后续排期/重排使用：每个任务只返回一行，跨周、重排和调整反馈不会重复；只返回最近有效状态为“已完成”、有实际投入且保留规则基线（`baseEstimateMin`，兼容旧版 `estimateSource='rules'` 的 `estimateMin`）的任务；手动估时、缺少规则基线、只标记“本次未做”或实际投入为 0 的不纳入。排期生成时会过滤已完成任务，因此已完成的作业不会在后续周次再次排入。
+- 与组员 B 的接口字段为 `{assignmentId, taskId, course, title, baseEstimateMin, actualMinutes, completedAt}`。完整浏览器验收步骤见 [学习进度与重排使用指南](docs/学习进度与重排使用指南.md)。
 
 ### 提醒规则、投递与恢复（UC-07、UC-08、UC-13）
 
@@ -147,7 +164,7 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 Webhook 请求体为 `{type:"reminder.delivery", channel, attempt, idempotencyKey, reminder}`，其中 `reminder` 只含白名单字段 `id, kind, assignmentId, taskId, itemId, course, title, referenceAt, triggerAt, leadMinutes`。**不会发送 `owner`、`scheduler_owner` Cookie 值、排期 ID 或其他内部投递状态**。`Idempotency-Key` 请求头为 `reminderId:channel`；返回任意 2xx 视为通道接受，408/429/5xx 可重试，其余 4xx 视为该通道永久失败并转下一通道。
 
-当前 Web 界面覆盖导入与确认；本分支补全了提醒的后端规则、持久化、HTTP API 与 Worker，尚未新增提醒页面。应用内兜底数据可从 `GET /api/reminders` 读取；`in_app` 适配器接受后状态为 `FALLBACK_DELIVERED`。
+当前 Web 界面覆盖导入与确认、排期生成与接受、学习进度记录和按剩余工时重排；提醒的后端规则、持久化、HTTP API 与 Worker 已补全，尚未新增提醒页面。应用内兜底数据可从 `GET /api/reminders` 读取；`in_app` 适配器接受后状态为 `FALLBACK_DELIVERED`。
 
 ## 验证
 
@@ -156,7 +173,7 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 57 项通过、3 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+默认 `npm test` 使用内存 PGlite，共 70 项测试，其中 67 项通过、3 项 PostgreSQL 集成测试按环境跳过（未配置 `TEST_DATABASE_URL` 时）。新增学习进度/重排测试位于 `apps/api/progress.test.js` 与 `apps/api/progress.http.test.js`。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
 PowerShell：
 
@@ -191,7 +208,11 @@ TEST_DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/schedule
 - 未到数据库 `next_attempt_at` 的旧队列任务不调用通道；旧 `exponential 1s` 任务在真实 BullMQ 中被精确延期到数据库时间；
 - 纽约 2027-03-14 春季前拨与 2027-11-07 秋季回拨的免打扰结束时刻按 IANA 时区计算正确；
 - 可重试失败先重试再降级；全通道失败保持 `FAILED`；Redis 数据丢失后从数据库恢复；
-- 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调。
+- 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调；
+- 学习反馈累计投入、重复提交不重复计数、修改旧记录、输入校验和未开始时间块拒绝；
+- 跨周汇总：累计实际相加，剩余工时/完成状态取结束时间最晚的记录，后补修改旧周不覆盖后续结果；
+- 按剩余工时重排：扣除未来已排时间只追加差额，保留未来锁定块，预览不改排期，版本/进度冲突返回 409；
+- 已完成任务不再次进入后续排期，且 `listCompletedTasks` 每个任务只返回一行、排除未完成/无规则基线/实际为 0 的任务。
 
 ## 架构与资料
 

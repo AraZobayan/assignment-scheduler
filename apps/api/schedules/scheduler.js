@@ -311,6 +311,14 @@ export function normalizeScheduleInput(input = {}) {
       raw.estimateBasis == null
         ? '调用方提供估时'
         : String(raw.estimateBasis).trim().slice(0, 500)
+    // 规则估时的原始基准单独保存：后续按剩余工时重排会调大 estimateMin，
+    // 但不能连带改掉完成统计所依赖的规则基线。没有基准的旧手工估时保持为空。
+    const baseEstimateMin =
+      Number.isInteger(raw.baseEstimateMin) && raw.baseEstimateMin > 0
+        ? raw.baseEstimateMin
+        : estimateSource === 'rules'
+          ? estimateMin
+          : null
     tasks.push({
       id,
       assignmentId: assignment.id,
@@ -322,6 +330,7 @@ export function normalizeScheduleInput(input = {}) {
       risk,
       estimateSource,
       estimateBasis,
+      baseEstimateMin,
     })
     taskIds.add(id)
   })

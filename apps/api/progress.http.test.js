@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createApp } from './app.js'
+import { openDatabase } from './database.js'
+
+function cookieFrom(response) {
+  const value = response.headers['set-cookie']
+  const first = Array.isArray(value) ? value[0] : value
+  assert.ok(first, '响应应设置 scheduler_owner Cookie')
+  return first.split(';')[0]
+}
+
+test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版本冲突', async t => {
+  const database = await openDatabase()
+  const app = createApp(
+    { logger: false },
+    {
+      database,
+      now: () => new Date('2027-02-08T00:00:00.000Z'),
+    },
+  )
+  t.after(async () => {
+    await app.close()
+    await database.close()
+  })
+
+  const health = await app.inject({ url: '/api/health' })
+  assert.equal(health.statusCode, 200)
+
+  const imported = await app.inject({
+    method: 'POST',
+    url: '/api/imports',
+    payload: { source: 'manual', text: '', useAI: false },
+  })
+  assert.equal(imported.statusCode, 200, imported.body)
+  const cookie = cookieFrom(imported)
+
+  const confirmed = await app.inject({
+    method: 'POST',
+    url: `/api/imports/${imported.json().sessionId}/confirm`,
+    headers: { cookie },
+    payload: {
+      fields: {
+        course: '数据库系统',
+        title: '课程设计',
+        deadline_at: '2027-02-10T23:59',
+        deliverable: '设计文档',
+        constraints: '',
+      },
+    },
+  })
+  assert.equal(confirmed.statusCode, 201, confirmed.body)
+
+  const assignmentResponse = await app.inject({
+    url: '/api/assignments',
+    headers: { cookie },
+  })
+  assert.equal(assignmentResponse.statusCode, 200, assignmentResponse.body)
+  const assignmentId = assignmentResponse.json().assignments[0].id
+
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/schedules',
+    headers: { cookie },
+    payload: {
+      week: '2027-02-08',
+      availability: [
+        {
+          id: 's1',
+          start: '2027-02-08T09:00',
+          end: '2027-02-08T11:00',
+          confidence: 'confirmed',
+          source: 'self',
+          kind: 'block',
+        },
+        {
+          id: 's2',
+          start: '2027-02-08T11:00',
+          end: '2027-02-08T13:00',
+          confidence: 'confirmed',
+          source: 'self',
+          kind: 'block',
+        },
+      ],
+      preferences: { minChunk: 15, maxChunk: 120, bufferRatio: 0 },
+      tasks: [
+        {
+          id: 't1',
+          assignmentId,
+          course: '数据库系统',
+          title: '课程设计',
+          estimateMin: 195,
+          remainingMin: 195,
+          risk: 'normal',
+          estimateSource: 'rules',
+          estimateBasis: '规则估算',
+          baseEstimateMin: 195,
+        },
+      ],
+    },
+  })
+  assert.equal(created.statusCode, 201, created.body)
+  const draft = created.json()
+  assert.equal(draft.items.length, 2)
+  const [first, second] = draft.items
+
+  const accepted = await app.inject({
+    method: 'POST',
+    url: `/api/schedules/${draft.id}/accept`,
+    headers: { cookie },
+    payload: { version: draft.version, now: '2027-02-08T00:05:00.000Z' },
+  })
+  assert.equal(accepted.statusCode, 200, accepted.body)
+
+  const before = await app.inject({
+    url: `/api/schedules/${draft.id}/progress`,
+    headers: { cookie },
+  })
+  assert.equal(before.statusCode, 200, before.body)
+  assert.equal(before.json().progressVersion, 0)
+  assert.equal(before.json().items[0].feedback, null)
+
+  const firstFeedback = {
+    scheduleVersion: 1,
+    revision: 0,
+    actualMinutes: 65,
+    remainingMinutes: 90,
+    status: 'partial',
+    now: '2027-02-08T01:30:00.000Z',
+  }
+  const saved = await app.inject({
+    method: 'PUT',
+    url: `/api/schedules/${draft.id}/items/${first.id}/progress`,
+    headers: { cookie },
+    payload: firstFeedback,
+  })
+  assert.equal(saved.statusCode, 200, saved.body)
+  assert.equal(saved.json().progressVersion, 1)
+  assert.equal(saved.json().tasks[0].actualMinutes, 65)
+  assert.equal(saved.json().tasks[0].remainingMinutes, 90)
+  assert.equal(saved.json().items[0].feedback.actualMinutes, 65)
+
+  const repeated = await app.inject({
+    method: 'PUT',
+    url: `/api/schedules/${draft.id}/items/${first.id}/progress`,
+    headers: { cookie },
+    payload: firstFeedback,
+  })
+  assert.equal(repeated.statusCode, 200, repeated.body)
+  assert.equal(repeated.json().progressVersion, 1)
+  assert.equal(repeated.json().tasks[0].actualMinutes, 65)
+
+  const preview = await app.inject({
+    method: 'POST',
+    url: `/api/schedules/${draft.id}/recover/preview`,
+    headers: { cookie },
+    payload: {
+      scheduleVersion: 1,
+      progressVersion: 1,
+      taskId: 't1',
+      remainingMinutes: 90,
+      now: '2027-02-08T01:35:00.000Z',
+    },
+  })
+  assert.equal(preview.statusCode, 200, preview.body)
+  assert.equal(preview.json().existingFutureMinutes, 75)
+  assert.equal(preview.json().additionalMinutes, 15)
+  assert.equal(preview.json().items[0].id, first.id)
+  assert.equal(preview.json().items[1].id, second.id)
+
+  const confirmedRecovery = await app.inject({
+    method: 'POST',
+    url: `/api/schedules/${draft.id}/recover/confirm`,
+    headers: { cookie },
+    payload: {
+      scheduleVersion: 1,
+      progressVersion: 1,
+      taskId: 't1',
+      remainingMinutes: 90,
+      now: '2027-02-08T01:40:00.000Z',
+    },
+  })
+  assert.equal(confirmedRecovery.statusCode, 200, confirmedRecovery.body)
+  assert.equal(confirmedRecovery.json().version, 2)
+  assert.equal(confirmedRecovery.json().items.length, 3)
+
+  const staleRecovery = await app.inject({
+    method: 'POST',
+    url: `/api/schedules/${draft.id}/recover/confirm`,
+    headers: { cookie },
+    payload: {
+      scheduleVersion: 1,
+      progressVersion: 1,
+      taskId: 't1',
+      remainingMinutes: 90,
+      now: '2027-02-08T01:45:00.000Z',
+    },
+  })
+  assert.equal(staleRecovery.statusCode, 409)
+  assert.equal(staleRecovery.json().code, 'VERSION_CONFLICT')
+
+  const progress = await app.inject({
+    url: `/api/schedules/${draft.id}/progress`,
+    headers: { cookie },
+  })
+  assert.equal(progress.statusCode, 200, progress.body)
+  assert.equal(progress.json().scheduleVersion, 2)
+  assert.equal(progress.json().tasks[0].actualMinutes, 65)
+
+  const otherBrowser = await app.inject({ url: '/api/health' })
+  const otherCookie = cookieFrom(otherBrowser)
+  const isolated = await app.inject({
+    url: `/api/schedules/${draft.id}/progress`,
+    headers: { cookie: otherCookie },
+  })
+  assert.equal(isolated.statusCode, 404)
+})

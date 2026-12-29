@@ -137,3 +137,109 @@ details p { margin-top: 10px; white-space: pre-wrap }
   .actions button { padding-inline: 12px }
   .field input, .field textarea, .editor textarea { font-size: 16px; min-width: 0 }
 }
+
+/* 页面切换与排期/学习进度 */
+.view-switch {
+  display: flex; gap: 4px; width: max-content; margin: 20px 0 0;
+  padding: 4px; border-radius: 10px; background: #e9eff2;
+}
+.view-switch button { padding: 8px 18px; font-size: 14px; font-weight: 600; color: #536777; }
+.view-switch button.active { color: var(--accent); background: white; box-shadow: 0 1px 4px #263c5020; }
+.heading { margin-top: 24px; }
+.week-caption { color: var(--muted); font-size: 14px; }
+.schedule-panel { margin-bottom: 36px; }
+.schedule-head { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; margin-bottom: 16px; }
+.schedule-head h2 { display: flex; align-items: center; gap: 8px; margin-bottom: 0; }
+.week-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.week-picker label { font-size: 13px; color: var(--muted); }
+.week-picker input { border: 1px solid #ced9e0; border-radius: 8px; padding: 6px 8px; background: #fff; }
+.week-picker small { font-size: 12px; color: var(--muted); }
+.icon-button { padding: 8px; border: 1px solid var(--line); }
+.schedule-status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 18px; font-size: 13px; color: #425466; }
+.status-pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #eef3f6; color: #425466; white-space: nowrap; }
+.status-pill.active, .status-pill.done { background: #e3f3ef; color: #05685f; }
+.status-pill.draft, .status-pill.partial { background: #fff1dc; color: #92520c; }
+.status-pill.unrecorded, .status-pill.skipped { background: #eef3f6; color: #647585; }
+.risk-text { display: inline-flex; align-items: center; gap: 4px; color: #a23823; }
+.draft-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; margin-bottom: 18px; border: 1px solid #f0d7b5; border-radius: 12px; background: #fffaf2; }
+.draft-banner strong { font-size: 14px; }
+.draft-banner p { margin-top: 4px; color: var(--muted); font-size: 13px; }
+.task-section, .item-section { margin-top: 20px; }
+.task-section h3, .item-section h3, .gaps-section h3 { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 15px; }
+.section-note { margin-bottom: 12px; color: var(--muted); font-size: 13px; }
+.task-progress-list { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.task-progress-row { display: flex; align-items: center; gap: 10px; padding: 12px 14px; }
+.task-progress-row + .task-progress-row { border-top: 1px solid var(--line); }
+.task-progress-row > div { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.task-progress-row strong { overflow-wrap: anywhere; font-size: 14px; }
+.task-progress-row small { color: var(--muted); font-size: 12px; }
+.replan-hint { color: var(--muted); font-size: 12px; text-align: right; }
+.schedule-items { display: grid; gap: 12px; }
+.schedule-item { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; background: #fff; }
+.item-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.item-top strong { display: block; overflow-wrap: anywhere; }
+.item-time { display: inline-flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+.item-minutes { color: var(--accent); font-weight: 600; white-space: nowrap; }
+.item-reason { margin-top: 6px; color: var(--muted); font-size: 12.5px; line-height: 1.55; }
+.item-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 12.5px; color: #425466; }
+.item-progress em { padding: 2px 7px; border-radius: 999px; background: #e3f3ef; color: #05685f; font-style: normal; font-weight: 600; }
+.item-progress small { color: var(--muted); }
+.item-progress .small-button { margin-left: auto; }
+.lock-note { display: inline-block; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.small-button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; color: var(--accent); background: #fff; white-space: nowrap; }
+.small-button:hover:enabled { background: #edf6f5; }
+.gaps-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.gaps-section h3 { color: #92520c; }
+.gap-row { margin-top: 6px; color: #425466; font-size: 13px; line-height: 1.55; }
+.availability-section { margin-top: 4px; }
+.availability-section h3 { margin-bottom: 6px; font-size: 15px; }
+.availability-head, .availability-row { display: grid; grid-template-columns: 100px minmax(100px, 1fr) 20px minmax(100px, 1fr) 36px; gap: 8px; align-items: center; }
+.availability-head { padding-bottom: 4px; color: var(--muted); font-size: 12px; }
+.availability-row { margin-bottom: 8px; }
+.availability-row select, .availability-row input { width: 100%; min-width: 0; padding: 8px; border: 1px solid #ced9e0; border-radius: 8px; background: #fff; }
+.availability-row > span { text-align: center; color: var(--muted); font-size: 13px; }
+.availability-row > button { display: grid; place-items: center; padding: 8px; color: #a23823; }
+.add-slot { margin-top: 6px; }
+.link-button { padding: 0 4px; color: var(--accent); text-decoration: underline; }
+.progress-dialog, .recovery-dialog { width: min(94%, 660px); max-height: 88vh; overflow: auto; }
+.dialog-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; font-size: 17px; }
+.dialog-title span { display: flex; align-items: center; gap: 8px; }
+.progress-task { display: flex; flex-direction: column; gap: 3px; padding: 12px 14px; margin-bottom: 12px; border-radius: 10px; background: #f4f8fa; color: #425466; font-size: 13px; }
+.progress-task strong { color: #182939; font-size: 14px; overflow-wrap: anywhere; }
+.progress-facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; }
+.progress-facts div { display: flex; flex-direction: column; gap: 4px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; }
+.progress-facts span { color: var(--muted); font-size: 11.5px; }
+.progress-facts b { color: #182939; font-size: 13px; }
+.notice.success-note { margin: -10px 0 16px; padding: 10px 12px; border-radius: 8px; background: #eef8f5; color: #05685f; }
+.progress-dialog .notice, .recovery-dialog .notice { margin: 10px 0; }
+.conflict-box { margin: 10px 0; padding: 12px; border: 1px solid #f0d7b5; border-radius: 10px; background: #fffaf2; color: #92520c; font-size: 13px; }
+.conflict-box p { margin-bottom: 8px; }
+.status-field { margin: 14px 0 0; padding: 0; border: 0; }
+.status-field legend { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
+.status-field > small { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.status-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.status-options label { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font-size: 14px; }
+.status-options label.picked { border-color: var(--accent); background: #eff8f7; color: #05685f; font-weight: 600; }
+.status-options input { accent-color: var(--accent); }
+.field label small { margin-left: auto; text-align: right; }
+.confirm-box { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 10px 12px; border: 1px solid #f0d7b5; border-radius: 10px; background: #fffaf2; color: #92520c; font-size: 13px; }
+.confirm-box input { margin-top: 3px; accent-color: var(--accent); }
+.confirm-box svg { flex-shrink: 0; margin-top: 2px; }
+.recovery-list { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.recovery-list h3 { margin-bottom: 6px; font-size: 14px; }
+.recovery-item { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; font-size: 13px; }
+.recovery-item + .recovery-item { border-top: 1px dashed var(--line); }
+.recovery-item em { margin-left: 6px; color: #05685f; font-size: 11px; font-style: normal; font-weight: 600; }
+.recovery-dialog .warn { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12.5px; }
+@media (max-width: 799px) {
+  .view-switch { margin-top: 14px; }
+  .schedule-head h2 { width: 100%; }
+  .week-picker { margin-left: 0; }
+  .schedule-head .icon-button { margin-left: auto; }
+  .draft-banner { flex-direction: column; align-items: stretch; }
+  .task-progress-row { flex-wrap: wrap; }
+  .replan-hint { text-align: left; }
+  .item-progress .small-button { margin-left: 0; }
+  .availability-head, .availability-row { grid-template-columns: 80px minmax(80px, 1fr) 16px minmax(80px, 1fr) 34px; }
+  .progress-facts { grid-template-columns: 1fr; }
+}

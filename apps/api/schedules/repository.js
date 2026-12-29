@@ -32,6 +32,7 @@ export function rowToRecord(row) {
     week: row.week,
     status: row.status,
     version: row.version,
+    progressVersion: row.progress_version ?? 0,
     input: row.input,
     current: row.current,
     history: row.history,
@@ -48,6 +49,7 @@ function recordValues(record) {
     record.week,
     record.status,
     record.version,
+    Number.isInteger(record.progressVersion) ? record.progressVersion : 0,
     JSON.stringify(record.input),
     JSON.stringify(record.current),
     JSON.stringify(record.history),
@@ -87,9 +89,9 @@ export class PgScheduleRepository {
    */
   async create(record) {
     const { rows } = await this.database.query(
-      `INSERT INTO schedules (id, owner_id, week, status, version, input, current, history,
+      `INSERT INTO schedules (id, owner_id, week, status, version, progress_version, input, current, history,
          created_at, updated_at, accepted_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        ON CONFLICT DO NOTHING
        RETURNING id`,
       recordValues(record),
@@ -123,6 +125,35 @@ export class PgScheduleRepository {
         record.owner,
         expectedStatus,
         expectedVersion,
+      ],
+    )
+    return rowToRecord(rows[0])
+  }
+
+  /**
+   * 按学习反馈后的剩余工时重排已生效排期。进度版本也必须匹配，避免反馈提交后
+   * 仍用旧预览覆盖掉新的学习结果。
+   */
+  async recover(record, { expectedVersion, expectedProgressVersion } = {}) {
+    if (!Number.isInteger(expectedVersion) || !Number.isInteger(expectedProgressVersion)) {
+      throw new TypeError('recover 必须提供 expectedVersion 和 expectedProgressVersion')
+    }
+    const { rows } = await this.database.query(
+      `UPDATE schedules
+       SET version = $2, input = $3, current = $4, history = $5, updated_at = $6
+       WHERE id = $1 AND owner_id = $7 AND status = 'ACTIVE'
+         AND version = $8 AND progress_version = $9
+       RETURNING *`,
+      [
+        record.id,
+        record.version,
+        JSON.stringify(record.input),
+        JSON.stringify(record.current),
+        JSON.stringify(record.history),
+        record.updatedAt,
+        record.owner,
+        expectedVersion,
+        expectedProgressVersion,
       ],
     )
     return rowToRecord(rows[0])

@@ -5,6 +5,7 @@ import {
   generatePlan,
   normalizeDay,
   normalizeScheduleInput,
+  normalizeWeek,
   parseInstant,
   summarizeSchedule,
   validatePlacement,
@@ -93,16 +94,18 @@ function taskEstimates(record) {
     risk: task.risk,
     source: task.estimateSource ?? 'provided',
     basis: task.estimateBasis ?? '',
+    baseEstimateMin: task.baseEstimateMin ?? null,
   }))
 }
 
-function toView(record, snapshot) {
+export function toView(record, snapshot) {
   return structuredClone({
     id: record.id,
     week: record.week,
     status: record.status,
     version: snapshot.version,
     currentVersion: record.version,
+    progressVersion: record.progressVersion ?? 0,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     acceptedAt: record.acceptedAt,
@@ -158,6 +161,7 @@ function storedInput(normalized) {
       risk: task.risk,
       estimateSource: task.estimateSource,
       estimateBasis: task.estimateBasis,
+      baseEstimateMin: task.baseEstimateMin,
     })),
     availability: normalized.availability.map(slot => ({
       id: slot.id,
@@ -201,12 +205,14 @@ export class ScheduleService {
     repository,
     listAssignments,
     getAvailability,
+    listCompletedTasks,
     now = () => new Date(),
     idFactory = () => randomUUID(),
   } = {}) {
     this.repository = repository ?? new MemoryScheduleRepository()
     this.listAssignments = listAssignments
     this.getAvailability = getAvailability
+    this.listCompletedTasks = listCompletedTasks
     this.now = now
     this.idFactory = idFactory
   }
@@ -254,12 +260,54 @@ export class ScheduleService {
 
     // 丢弃客户端可能传入的 assignments，避免绕过作业确认。
     const { assignments: _untrustedAssignments, ...clientInput } = input
-    const normalized = normalizeScheduleInput({
+    let source = {
       ...clientInput,
       assignments,
       availability,
       now: nowIso,
-    })
+    }
+    let normalized = normalizeScheduleInput(source)
+
+    // 跨周汇总中已经完成的任务不再生成新时间块；若某份作业的任务全部完成，
+    // 连这份作业一起移除，避免规则规划器又为它自动补出任务。
+    if (typeof this.listCompletedTasks === 'function') {
+      const completed = await this.listCompletedTasks(owner)
+      const completedKeys = new Set(
+        (Array.isArray(completed) ? completed : [])
+          .filter(task => task && typeof task === 'object')
+          .map(task => `${task.assignmentId}\u0000${task.taskId}`),
+      )
+      if (completedKeys.size > 0) {
+        const keptTasks = normalized.tasks.filter(
+          task => !completedKeys.has(`${task.assignmentId}\u0000${task.id}`),
+        )
+        if (keptTasks.length === 0) {
+          throw new ScheduleError('ALL_TASKS_COMPLETED', '已确认的作业任务均已完成，无需再生成排期', 409)
+        }
+        const keptAssignmentIds = new Set(keptTasks.map(task => task.assignmentId))
+        const keptAssignments = assignments.filter(assignment =>
+          keptAssignmentIds.has(assignment.id),
+        )
+        const keptRawTasks = keptTasks.map(task => ({
+          id: task.id,
+          assignmentId: task.assignmentId,
+          title: task.title,
+          estimateMin: task.estimateMin,
+          remainingMin: task.remainingMin,
+          risk: task.risk,
+          estimateSource: task.estimateSource,
+          estimateBasis: task.estimateBasis,
+          baseEstimateMin: task.baseEstimateMin,
+        }))
+        source = {
+          ...source,
+          assignments: keptAssignments,
+          tasks: keptRawTasks,
+        }
+        normalized = normalizeScheduleInput(source)
+      }
+    }
+
     const existing = await this.repository.findByOwnerWeek(owner, normalized.week)
     if (existing) {
       throw new ScheduleError('SCHEDULE_EXISTS', '该周已有排期草稿或生效计划', 409, {
@@ -269,7 +317,7 @@ export class ScheduleService {
       })
     }
 
-    const plan = generatePlan({ ...clientInput, assignments, availability, now: nowIso })
+    const plan = generatePlan(source)
     const createdAt = nowIso
     const snapshot = {
       version: 1,
@@ -285,6 +333,7 @@ export class ScheduleService {
       week: normalized.week,
       status: 'DRAFT',
       version: 1,
+      progressVersion: 0,
       input: storedInput(normalized),
       createdAt,
       updatedAt: createdAt,
@@ -322,6 +371,12 @@ export class ScheduleService {
       })
     }
     return toView(record, snapshot)
+  }
+
+  async findForWeek(owner, week) {
+    const normalizedWeek = normalizeWeek(week, this.clockNowMs())
+    const record = await this.repository.findByOwnerWeek(owner, normalizedWeek)
+    return record ? toView(record, record.current) : null
   }
 
   async patch(owner, id, body = {}) {

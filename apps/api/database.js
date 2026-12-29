@@ -3,11 +3,12 @@ import { PGlite } from '@electric-sql/pglite'
 import pg from 'pg'
 import { IMPORT_SCHEMA } from './imports/store.js'
 import { SCHEDULE_SCHEMA } from './schedules/repository.js'
+import { PROGRESS_SCHEMA } from './progress/schema.js'
 import { OUTBOX_SCHEMA } from './outbox/schema.js'
 import { REMINDER_SCHEMA } from './reminders/schema.js'
 import { runReminderMigrations } from './reminders/migrations.js'
 
-const schema = [IMPORT_SCHEMA, SCHEDULE_SCHEMA, OUTBOX_SCHEMA, REMINDER_SCHEMA].join('\n')
+const schema = [IMPORT_SCHEMA, SCHEDULE_SCHEMA, PROGRESS_SCHEMA, OUTBOX_SCHEMA, REMINDER_SCHEMA].join('\n')
 
 /**
  * 一个 API 进程只打开一个数据库适配器。PostgreSQL 使用连接池逐事务取连接；

@@ -5,6 +5,8 @@ import {
   History, Inbox, Mail, PenLine, ScanText, Sparkles, X,
 } from 'lucide-react'
 import { readFile } from './readFile'
+import { api } from './http'
+import { SchedulePage } from './SchedulePage'
 import './style.css'
 
 const example = `课程：系统设计与分析
@@ -37,17 +39,8 @@ type Session = {
 type Assignment = Omit<Values, 'deadline_at'> & { id: string; dueAt: string }
 const empty = { course: '', title: '', deadline_at: '', deliverable: '', constraints: '' }
 
-async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const res = await fetch('/api/' + path, {
-    method, ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-  })
-  if (res.status === 204) return undefined as T
-  const data = await res.json().catch(() => null)
-  if (!res.ok || !data) throw Error(res.status < 500 && data?.message || '服务暂时不可用，请稍后重试。')
-  return data
-}
-
 function App() {
+  const [view, setView] = useState<'import' | 'schedule'>('import')
   const [source, setSource] = useState<Source>('text')
   const [text, setText] = useState('')
   const [fileName, setFileName] = useState('')
@@ -147,6 +140,13 @@ function App() {
       </button>
     </div></header>
     <main>
+      <div className="view-switch" role="tablist" aria-label="功能切换">
+        <button role="tab" aria-selected={view === 'import'} className={view === 'import' ? 'active' : ''}
+          onClick={() => setView('import')}>导入作业</button>
+        <button role="tab" aria-selected={view === 'schedule'} className={view === 'schedule' ? 'active' : ''}
+          onClick={() => setView('schedule')}>排期与学习进度</button>
+      </div>
+      {view === 'schedule' ? <SchedulePage assignments={assignments} onGoImport={() => setView('import')} /> : (<>
       <div className="heading"><h1>导入作业</h1>
         <ol>{['录入说明', '核对信息', '完成'].map((label, index) => {
           const step = saved ? 2 : session ? 1 : 0
@@ -226,6 +226,7 @@ function App() {
           </form>
         </section>
       </div>}
+      </>)}
     </main>
     <dialog ref={history} aria-label="已导入作业">
       <h2>已导入作业<button aria-label="关闭" onClick={() => history.current?.close()}><X/></button></h2>

@@ -5,6 +5,8 @@ import { openDatabase } from '../database.js'
 import { ReminderService } from '../reminders/service.js'
 import { reminderRoutes } from '../reminders/routes.js'
 import { PgScheduleRepository } from './repository.js'
+import { ProgressService } from '../progress/service.js'
+import { listCompletedTasks } from '../progress/history.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -25,9 +27,9 @@ function sendError(app, reply, error) {
 export async function scheduleRoutes(app, options = {}) {
   let service = options.scheduleService
   let database = options.database
+  let repository = options.scheduleRepository
 
   if (!service) {
-    let repository = options.scheduleRepository
     if (!repository) {
       if (!database) {
         database = await openDatabase({
@@ -44,8 +46,29 @@ export async function scheduleRoutes(app, options = {}) {
       repository,
       listAssignments: options.listAssignments,
       getAvailability: options.getAvailability,
+      listCompletedTasks:
+        options.listCompletedTasks ??
+        (database ? owner => listCompletedTasks(database, owner) : undefined),
       now: options.now,
     })
+  }
+
+  if (!repository && database) repository = new PgScheduleRepository(database)
+  const progressService =
+    options.progressService ??
+    (database && repository
+      ? new ProgressService({
+          database,
+          scheduleRepository: repository,
+          now: options.now,
+        })
+      : null)
+
+  function requireProgressService() {
+    if (!progressService) {
+      throw new ScheduleError('PROGRESS_UNAVAILABLE', '学习反馈服务未配置', 503)
+    }
+    return progressService
   }
 
   const ownerOf = typeof options.ownerOf === 'function' ? options.ownerOf : ownerFromRequest
@@ -123,6 +146,19 @@ export async function scheduleRoutes(app, options = {}) {
     }
   })
 
+  app.get('/api/schedules', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      const week = request.query?.week
+      if (!week) {
+        throw new ScheduleError('VALIDATION_ERROR', 'week 不能为空', 400, { field: 'week' })
+      }
+      return reply.send({ schedule: await service.findForWeek(owner, week) })
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
   app.get('/api/schedules/:id', async (request, reply) => {
     try {
       const owner = ownerOf(request)
@@ -163,6 +199,74 @@ export async function scheduleRoutes(app, options = {}) {
           ? request.body
           : {}
       return reply.send(await service.accept(owner, request.params.id, body))
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
+  app.get('/api/schedules/:id/progress', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
+      }
+      return reply.send(await requireProgressService().get(owner, request.params.id))
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
+  app.put('/api/schedules/:id/items/:itemId/progress', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
+      }
+      const itemId = String(request.params.itemId ?? '')
+      if (!itemId) throw new ScheduleError('VALIDATION_ERROR', 'itemId 不能为空', 400, { field: 'itemId' })
+      const body =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? request.body
+          : {}
+      return reply.send(
+        await requireProgressService().record(owner, request.params.id, itemId, body),
+      )
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
+  app.post('/api/schedules/:id/recover/preview', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
+      }
+      const body =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? request.body
+          : {}
+      return reply.send(
+        await requireProgressService().previewRecovery(owner, request.params.id, body),
+      )
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
+  app.post('/api/schedules/:id/recover/confirm', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      if (!isUuid(request.params.id)) {
+        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
+      }
+      const body =
+        request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+          ? request.body
+          : {}
+      return reply.send(
+        await requireProgressService().confirmRecovery(owner, request.params.id, body),
+      )
     } catch (error) {
       return sendError(app, reply, error)
     }
