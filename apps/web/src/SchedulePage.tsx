@@ -63,8 +63,10 @@ type Props = {
   profile: Profile
   go: Go
   refresh: () => Promise<void>
+  now?: number
 }
-export default function SchedulePage({ week, setWeek, profile, go, refresh }: Props) {
+export default function SchedulePage({ week, setWeek, profile, go, refresh, now }: Props) {
+  const nowMs = now ?? Date.now()
   const [context, setContext] = useState<WeekData>()
   const plan = context?.schedule
   const [preview, setPreview] = useState<Preview>()
@@ -94,7 +96,7 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const changes = new Map(plan?.comparison?.changes.map(c => [c.after?.id, c.kind]))
   const items = plan?.items ?? []
   const days = weekNames.map((_, i) => addDay(week, i))
-  const today = day(new Date().toISOString())
+  const today = day(new Date(nowMs).toISOString())
   const allTimes = [
     ...profile.classes,
     ...(showStudy ? profile.study : []),
@@ -720,7 +722,7 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
                 {progressReady && (() => {
                   const progressItem = progress.items.find(item => item.id === popup.id)
                   const taskDone = completedTaskIds.includes(popup.taskId)
-                  const started = Date.parse(popup.start) <= Date.now()
+                  const started = Date.parse(popup.start) <= nowMs
                   return (
                     <>
                       <h3>学习进度</h3>

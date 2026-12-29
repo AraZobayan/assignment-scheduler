@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { isUuid } from '../identity.js'
 import { getTimetable } from './timetable.js'
 import { ScheduleError } from './scheduler.js'
+import {
+  getTaskProgressVersion,
+  lockTaskProgressVersion as lockTaskVersionRow,
+} from '../progress/state.js'
 
 export const SCHEDULE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS timetables (
@@ -97,6 +101,14 @@ export class PgScheduleRepository {
     return rows
   }
 
+  async taskProgressVersion(owner, assignmentId, taskId, tx = this.database) {
+    return getTaskProgressVersion(this.database, owner, assignmentId, taskId, tx)
+  }
+
+  async lockTaskProgressVersion(owner, assignmentId, taskId, tx = this.database) {
+    return lockTaskVersionRow(this.database, owner, assignmentId, taskId, tx)
+  }
+
   /**
    * 只创建，不覆盖。并发创建同一 owner/week 时由唯一约束裁决，返回 false 交给
    * 服务层转换为 SCHEDULE_EXISTS，而不是静默更新另一条排期。
@@ -180,6 +192,14 @@ export class PgScheduleRepository {
    */
   async acceptWithOutbox(record, eventPayload, { validate, supplement = false, expectedProgressVersion } = {}) {
     return this.database.transaction(async tx => {
+      // 先锁排期行，再执行 validate 中的周工作量/任务反馈版本检查。学习反馈
+      // 同样先锁该排期再累加任务版本，固定加锁顺序可避免确认旧预览与并发反馈
+      // 互相遗漏，也防止旧重排覆盖新学习结果。
+      const locked = await tx.query(
+        'SELECT id FROM schedules WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+        [record.id, record.owner],
+      )
+      if (locked.rows.length === 0) return { applied: false }
       const profile = await getTimetable(tx, record.owner, true)
       if (profile.version !== (record.input.timetableVersion ?? 0)) {
         throw new ScheduleError('STALE_TIMETABLE', '课表已变更，请先重新排期再接受。', 409)

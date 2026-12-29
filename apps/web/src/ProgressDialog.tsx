@@ -35,7 +35,9 @@ export function ProgressDialog({ scheduleId, item, task, progress, onClose, onSa
   const [status, setStatus] = useState<Status>(existing?.status ?? 'partial')
   const [actual, setActual] = useState(existing ? String(existing.actualMinutes) : '')
   const [remaining, setRemaining] = useState(
-    String(task?.remainingMinutes ?? (existing?.remainingMinutes || item.minutes)),
+    // 编辑历史反馈时只覆盖这一块的数据，不能默认填入任务最新汇总值
+    // （否则修改较早时间块的实际投入会顺手改掉它的剩余工时）。
+    String(existing ? existing.remainingMinutes : task?.remainingMinutes ?? item.minutes),
   )
   const [saving, setSaving] = useState(false)
   const [refreshing, setRefreshing] = useState(false)

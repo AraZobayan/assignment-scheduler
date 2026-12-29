@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { ScheduleError, generatePlan, parseInstant } from '../schedules/scheduler.js'
-import { toView } from '../schedules/service.js'
+import { ScheduleError, parseInstant } from '../schedules/scheduler.js'
 import { PgScheduleRepository, rowToRecord } from '../schedules/repository.js'
 import { PgProgressRepository, rowToProgress } from './repository.js'
 import { buildProgressSummary } from './summary.js'
+import { bumpTaskProgressVersion } from './state.js'
 
 const STATUSES = new Set(['partial', 'done', 'skipped'])
 const MAX_ACTUAL_MINUTES = 1440
@@ -49,18 +49,6 @@ function validateFeedback(body) {
     )
   }
   return { actualMinutes, remainingMinutes, status }
-}
-
-function validateRecoveryBody(body) {
-  const scheduleVersion = requireInteger(body?.scheduleVersion, 'scheduleVersion', { min: 0 })
-  const progressVersion = requireInteger(body?.progressVersion, 'progressVersion', { min: 0 })
-  const taskId = String(body?.taskId ?? '').trim()
-  if (!taskId) throw validation('taskId 不能为空', 'taskId')
-  const remainingMinutes = requireInteger(body.remainingMinutes, 'remainingMinutes', {
-    min: 1,
-    max: MAX_REMAINING_MINUTES,
-  })
-  return { scheduleVersion, progressVersion, taskId, remainingMinutes }
 }
 
 export function progressRowToView(row) {
@@ -179,7 +167,8 @@ export class ProgressService {
     const feedback = validateFeedback(body)
     const scheduleVersion = requireInteger(body.scheduleVersion, 'scheduleVersion', { min: 0 })
     const revision = requireInteger(body.revision, 'revision', { min: 0 })
-    const nowMs = this.clockNowMs(body.now)
+    // 是否已开始只能按服务器时钟判断，客户端请求体里的时间不能作为学习凭证。
+    const nowMs = this.clockNowMs()
     const nowIso = new Date(nowMs).toISOString()
 
     return this.database.transaction(async tx => {
@@ -318,6 +307,9 @@ export class ProgressService {
          RETURNING progress_version`,
         [record.id, owner],
       )
+      // 同一任务的反馈可能从另一周被修改；任务级版本跨所有生效周累计，
+      // 供重排预览和确认判断“这条任务的需求是否已被其他周改动”。
+      await bumpTaskProgressVersion(tx, owner, item.assignmentId, item.taskId, nowIso)
       const rowsAfter = await this.rowsActiveIn(tx, owner)
       const recordsAfter = await this.activeRecordsIn(tx, owner)
       return buildProgressSummary(record, rowsAfter, {
@@ -325,186 +317,5 @@ export class ProgressService {
         records: recordsAfter,
       })
     })
-  }
-
-  buildRecoveryPlan(record, summary, taskId, remainingMinutes, nowMs) {
-    const taskSummary = summary.tasks.find(task => task.taskId === taskId)
-    if (!taskSummary) {
-      throw new ScheduleError('TASK_NOT_FOUND', '找不到要重排的任务', 404, { taskId })
-    }
-    if (taskSummary.completed) {
-      throw new ScheduleError('TASK_COMPLETED', '已完成任务不能再按剩余工时重排', 409, {
-        taskId,
-      })
-    }
-
-    const nowIso = new Date(nowMs).toISOString()
-    // 已排的未来时间块仍然有效：剩余分钟数是“从当前时刻算起还需要学习”
-    // 的总量，因此先扣除未来已排分钟，只为不足的部分追加新时间块。
-    const kept = (record.current.items ?? []).map(item => ({ ...item }))
-    const futureScheduledMinutes = kept
-      .filter(item => {
-        if (item.taskId !== taskId) return false
-        const startMs = parseInstant(item.start, 'item.start').getTime()
-        return startMs >= nowMs
-      })
-      .reduce((sum, item) => sum + item.minutes, 0)
-    const additionalMinutes = Math.max(0, remainingMinutes - futureScheduledMinutes)
-
-    let targetTask = null
-    const tasksForPlan = (record.input.tasks ?? []).map(task => {
-      if (task.id !== taskId) return { ...task, remainingMin: 0 }
-      targetTask = {
-        ...task,
-        // 剩余工时可能因实际学习情况而高于原估时，放宽估时上限；
-        // 已排的未来时间块作为固定占用保留，只为差额追加新块。
-        estimateMin: Math.max(task.estimateMin ?? 0, remainingMinutes),
-        remainingMin: additionalMinutes,
-      }
-      return targetTask
-    })
-    if (!targetTask) {
-      throw new ScheduleError('TASK_NOT_FOUND', '找不到要重排的任务', 404, { taskId })
-    }
-
-    // 重排只能使用当前时刻之后的可用时间，不能把未完成部分排进已经过去的时间。
-    const availability = []
-    for (const slot of record.input.availability ?? []) {
-      const startMs = parseInstant(slot.start, 'availability.start').getTime()
-      const endMs = parseInstant(slot.end, 'availability.end').getTime()
-      if (endMs <= nowMs) continue
-      const clippedStart = Math.max(startMs, Math.ceil(nowMs / 60000) * 60000)
-      if (clippedStart >= endMs) continue
-      availability.push({
-        ...slot,
-        start: new Date(clippedStart).toISOString(),
-        end: new Date(endMs).toISOString(),
-      })
-    }
-
-    const plan = generatePlan({
-      ...record.input,
-      week: record.week,
-      now: nowIso,
-      availability,
-      tasks: tasksForPlan,
-      fixedItems: kept,
-    })
-
-    return {
-      plan,
-      kept,
-      removedItemIds: [],
-      futureScheduledMinutes,
-      additionalMinutes,
-      targetTask,
-      nextTask: {
-        ...record.input.tasks.find(task => task.id === taskId),
-        estimateMin: targetTask.estimateMin,
-        remainingMin: remainingMinutes,
-      },
-      nowIso,
-    }
-  }
-
-  recoveryResponse(record, taskId, remainingMinutes, recovery, progressSummary) {
-    const taskSummary = progressSummary.tasks.find(task => task.taskId === taskId)
-    return {
-      scheduleId: record.id,
-      week: record.week,
-      scheduleVersion: record.version,
-      progressVersion: record.progressVersion ?? 0,
-      taskId,
-      remainingMinutes,
-      previousRemainingMinutes: taskSummary?.remainingMinutes ?? null,
-      existingFutureMinutes: recovery.futureScheduledMinutes,
-      additionalMinutes: recovery.additionalMinutes,
-      removedItemIds: recovery.removedItemIds,
-      items: recovery.plan.items,
-      gaps: recovery.plan.gaps,
-      risks: recovery.plan.risks,
-      summary: recovery.plan.summary,
-    }
-  }
-
-  async previewRecovery(owner, id, body = {}) {
-    const request = validateRecoveryBody(body)
-    const nowMs = this.clockNowMs(body.now)
-    const record = await this.loadActive(owner, id)
-    this.requireScheduleVersion(record, request.scheduleVersion)
-    this.requireProgressVersion(record, request.progressVersion)
-    const progress = await this.activeProgress(owner, record)
-    const recovery = this.buildRecoveryPlan(
-      record,
-      progress,
-      request.taskId,
-      request.remainingMinutes,
-      nowMs,
-    )
-    return this.recoveryResponse(record, request.taskId, request.remainingMinutes, recovery, progress)
-  }
-
-  async confirmRecovery(owner, id, body = {}) {
-    const request = validateRecoveryBody(body)
-    const nowMs = this.clockNowMs(body.now)
-    const record = await this.loadActive(owner, id)
-    this.requireScheduleVersion(record, request.scheduleVersion)
-    this.requireProgressVersion(record, request.progressVersion)
-    const progress = await this.activeProgress(owner, record)
-    const recovery = this.buildRecoveryPlan(
-      record,
-      progress,
-      request.taskId,
-      request.remainingMinutes,
-      nowMs,
-    )
-
-    const next = structuredClone(record)
-    const nextVersion = record.version + 1
-    const snapshot = {
-      version: nextVersion,
-      items: recovery.plan.items,
-      gaps: recovery.plan.gaps,
-      risks: recovery.plan.risks,
-      summary: recovery.plan.summary,
-      createdAt: recovery.nowIso,
-    }
-    next.version = nextVersion
-    next.current = snapshot
-    next.history.push(snapshot)
-    next.updatedAt = recovery.nowIso
-    next.input.tasks = (next.input.tasks ?? []).map(task =>
-      task.id === request.taskId ? recovery.nextTask : task,
-    )
-
-    const saved =
-      typeof this.scheduleRepository.recover === 'function'
-        ? await this.scheduleRepository.recover(next, {
-            expectedVersion: record.version,
-            expectedProgressVersion: record.progressVersion ?? 0,
-          })
-        : null
-    if (!saved) {
-      const latest = await this.scheduleRepository.get(id)
-      if (!latest || latest.owner !== owner) {
-        throw new ScheduleError('SCHEDULE_NOT_FOUND', '找不到排期', 404)
-      }
-      if (latest.status !== 'ACTIVE') {
-        throw new ScheduleError('SCHEDULE_NOT_ACTIVE', '排期状态已变化，请刷新后重试', 409, {
-          status: latest.status,
-        })
-      }
-      if ((latest.progressVersion ?? 0) !== (record.progressVersion ?? 0)) {
-        throw new ScheduleError('PROGRESS_CONFLICT', '学习进度已变化，请重新预览后再确认', 409, {
-          currentProgressVersion: latest.progressVersion ?? 0,
-          providedProgressVersion: record.progressVersion ?? 0,
-        })
-      }
-      throw new ScheduleError('VERSION_CONFLICT', '排期已变化，请刷新后重试', 409, {
-        currentVersion: latest.version,
-        providedVersion: record.version,
-      })
-    }
-    return toView(saved, saved.current)
   }
 }

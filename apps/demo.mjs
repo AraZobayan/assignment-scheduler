@@ -28,7 +28,9 @@ const mailer = {
     return current.send(...args)
   },
 }
-const app = createApp({}, { database, demo: true, mailer })
+// 仅演示用用例 06 会推进到“已开始”的模拟时间；其他场景和正式环境始终使用真实时钟。
+let demoNow = null
+const app = createApp({}, { database, demo: true, mailer, now: () => new Date(demoNow ?? Date.now()) })
 const reminders = new ReminderService({ database, personalMail: true })
 const delivery = new DeliveryService({ database, notifiers: createHttpNotifiers({ env: {}, database, mailer }) })
 const dayOf = (week, day) => new Date(Date.parse(week) + day * 86400000).toISOString().slice(0, 10)
@@ -58,9 +60,11 @@ const study = [
 app.get('/api/demo', (req) => sessions.get(req.owner) ?? { fresh: true })
 app.post('/api/demo/start', async (req, reply) => {
   const kind = req.body?.kind
-  if (!['plan', 'import', 'tight', 'notice', 'mail'].includes(kind))
+  if (!['plan', 'import', 'tight', 'notice', 'mail', 'progress'].includes(kind))
     return reply.code(400).send({ message: '未知场景' })
+  demoNow = null
   const week = dayOf(normalizeWeek(undefined, Date.now()), 7)
+  const sunday = dayOf(week, 6)
   const owner = randomUUID()
   const cookie = 'scheduler_demo=' + owner
   async function call(url, payload, method = 'POST') {
@@ -68,6 +72,7 @@ app.post('/api/demo/start', async (req, reply) => {
     if (res.statusCode >= 400) throw new Error(res.body)
     return res.json()
   }
+  if (kind === 'progress') demoNow = new Date(`${sunday}T08:50:00+08:00`)
   await call(
     'timetable',
     { version: 0, classes, study: kind === 'tight' ? study.slice(0, 1) : study },
@@ -78,7 +83,50 @@ app.post('/api/demo/start', async (req, reply) => {
     { leadMinutes: kind === 'mail' ? [43200] : [43200, 60], startLeadMinutes: kind === 'mail' ? null : 10, channels: ['in_app'] },
     'PUT',
   )
-  if (kind !== 'import') {
+  if (kind === 'progress') {
+    const { sessionId } = await call('imports', { source: 'manual' })
+    await call('imports/' + sessionId + '/confirm', {
+      fields: {
+        course: '数据库系统',
+        title: 'SQL 查询优化',
+        deliverable: '实验报告',
+        deadline_at: sunday + 'T21:00',
+      },
+    })
+    const { assignments } = await call('assignments', undefined, 'GET')
+    const assignment = assignments.find(item => item.status === 'confirmed')
+    const draft = await call('schedules', {
+      week,
+      availability: [
+        { id: 'progress-1', start: sunday + 'T09:00', end: sunday + 'T09:40', confidence: 'confirmed', source: 'self', kind: 'block' },
+        { id: 'progress-2', start: sunday + 'T09:40', end: sunday + 'T10:50', confidence: 'confirmed', source: 'self', kind: 'block' },
+        { id: 'progress-3', start: sunday + 'T11:00', end: sunday + 'T12:00', confidence: 'confirmed', source: 'self', kind: 'block' },
+      ],
+      preferences: { minChunk: 15, maxChunk: 60, bufferRatio: 0 },
+      tasks: [{
+        id: 'progress-task',
+        assignmentId: assignment.id,
+        course: assignment.course,
+        title: assignment.title,
+        estimateMin: 100,
+        remainingMin: 100,
+        risk: 'normal',
+        estimateSource: 'rules',
+        estimateBasis: '规则估算',
+        baseEstimateMin: 100,
+      }],
+    })
+    const firstBlock = [...draft.items].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))[0]
+    await call('schedules/' + draft.id + '/accept', { version: draft.version })
+    demoNow = new Date(`${sunday}T10:10:00+08:00`)
+    await call('schedules/' + draft.id + '/items/' + firstBlock.id + '/progress', {
+      scheduleVersion: draft.version,
+      revision: 0,
+      actualMinutes: 65,
+      remainingMinutes: 90,
+      status: 'partial',
+    }, 'PUT')
+  } else if (kind !== 'import') {
     for (const [course, title, deliverable, day] of [
       ['交互设计', '首页原型', 'Figma 链接', 1],
       ['数据库系统', '索引分析', '分析报告 PDF', 2],
@@ -97,7 +145,7 @@ app.post('/api/demo/start', async (req, reply) => {
       await tick()
     }
   }
-  const state = { week, kind }
+  const state = { week, kind, ...(kind === 'progress' ? { now: demoNow.toISOString() } : {}) }
   // 更换场景后旧的演示身份不应继续发送邮件。
   if (sessions.delete(req.owner)) {
     await database.query('DELETE FROM user_profiles WHERE owner_id = $1', [req.owner])

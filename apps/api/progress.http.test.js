@@ -12,11 +12,12 @@ function cookieFrom(response) {
 
 test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版本冲突', async t => {
   const database = await openDatabase()
+  let clock = new Date('2027-02-08T00:00:00.000Z')
   const app = createApp(
     { logger: false },
     {
       database,
-      now: () => new Date('2027-02-08T00:00:00.000Z'),
+      now: () => new Date(clock),
     },
   )
   t.after(async () => {
@@ -112,11 +113,12 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
   assert.equal(draft.items.length, 2)
   const [first, second] = draft.items
 
+  clock = new Date('2027-02-08T00:05:00.000Z')
   const accepted = await app.inject({
     method: 'POST',
     url: `/api/schedules/${draft.id}/accept`,
     headers: { cookie },
-    payload: { version: draft.version, now: '2027-02-08T00:05:00.000Z' },
+    payload: { version: draft.version },
   })
   assert.equal(accepted.statusCode, 200, accepted.body)
 
@@ -134,8 +136,18 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
     actualMinutes: 65,
     remainingMinutes: 240,
     status: 'partial',
-    now: '2027-02-08T01:30:00.000Z',
   }
+  // 服务器时钟仍是 00:05Z，客户端不能通过请求体 now 提前记录尚未开始的时间块。
+  const premature = await app.inject({
+    method: 'PUT',
+    url: `/api/schedules/${draft.id}/items/${first.id}/progress`,
+    headers: { cookie },
+    payload: { ...firstFeedback, now: '2027-02-08T01:30:00.000Z' },
+  })
+  assert.equal(premature.statusCode, 409, premature.body)
+  assert.equal(premature.json().code, 'BLOCK_NOT_STARTED')
+
+  clock = new Date('2027-02-08T01:30:00.000Z')
   const saved = await app.inject({
     method: 'PUT',
     url: `/api/schedules/${draft.id}/items/${first.id}/progress`,
@@ -170,9 +182,9 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
     },
   })
   assert.equal(preview.statusCode, 200, preview.body)
-  assert.equal(preview.json().futureMinutes, 195)
-  assert.equal(preview.json().extraMinutes, 45)
-  assert.equal(preview.json().items.length, 1)
+  assert.equal(preview.json().futureMinutes, 165)
+  assert.equal(preview.json().extraMinutes, 75)
+  assert.equal(preview.json().items.length, 2)
   assert.equal(preview.json().changed, true)
 
   const confirmedRecovery = await app.inject({
@@ -189,7 +201,7 @@ test('HTTP 学习反馈与按剩余工时重排：记录、重复提交和旧版
   })
   assert.equal(confirmedRecovery.statusCode, 200, confirmedRecovery.body)
   assert.equal(confirmedRecovery.json().version, 2)
-  assert.equal(confirmedRecovery.json().items.length, 3)
+  assert.equal(confirmedRecovery.json().items.length, 4)
 
   const staleRecovery = await app.inject({
     method: 'POST',

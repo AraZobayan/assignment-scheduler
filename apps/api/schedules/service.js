@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { expandWeek } from './timetable.js'
-import { recoveryDemand, sameWorkload, weeklyWorkload } from './workload.js'
+import { filterCompletedTasks, recoveryDemand, sameWorkload, weeklyWorkload } from './workload.js'
 import { explainItems, compareVersions } from './analysis.js'
 import {
   ScheduleError,
@@ -63,6 +63,14 @@ export class MemoryScheduleRepository {
     return [...this.records.values()]
       .filter(r => r.owner === owner && r.week !== week && r.status === 'ACTIVE')
       .map(r => ({ tasks: r.input.tasks, items: r.current.items }))
+  }
+
+  taskProgressVersion() {
+    return 0
+  }
+
+  lockTaskProgressVersion() {
+    return 0
   }
 
   // 内存适配器也要把跨周检查与提交串行化，否则并发草稿都能看到相同的可用工时。
@@ -249,8 +257,7 @@ export class ScheduleService {
     listAssignments,
     readConfirmed,
     getAvailability,
-    listCompletedTasks,
-    isTaskCompleted,
+    listCompletedTaskKeys,
     timetable,
     now = () => new Date(),
     idFactory = () => randomUUID(),
@@ -262,8 +269,7 @@ export class ScheduleService {
       return (Array.isArray(result) ? result : result?.assignments ?? []).filter(a => a?.status === 'confirmed')
     }))
     this.getAvailability = getAvailability
-    this.listCompletedTasks = listCompletedTasks
-    this.isTaskCompleted = isTaskCompleted
+    this.listCompletedTaskKeys = listCompletedTaskKeys
     this.timetable = timetable
     this.now = now
     this.idFactory = idFactory
@@ -274,9 +280,17 @@ export class ScheduleService {
     return parseInstant(raw ?? new Date(), 'now').getTime()
   }
 
-  async taskIsCompleted(owner, task) {
-    if (typeof this.isTaskCompleted !== 'function' || !task) return false
-    return (await this.isTaskCompleted(owner, task.assignmentId, task.id)) === true
+  async completedTaskKeys(owner, tx) {
+    if (typeof this.listCompletedTaskKeys !== 'function') return []
+    const keys = await this.listCompletedTaskKeys(owner, tx)
+    return (Array.isArray(keys) ? keys : []).filter(key =>
+      key && typeof key.assignmentId === 'string' && typeof key.taskId === 'string')
+  }
+
+  async taskIsCompleted(owner, task, tx) {
+    if (!task) return false
+    const keys = await this.completedTaskKeys(owner, tx)
+    return keys.some(key => key.assignmentId === task.assignmentId && key.taskId === task.id)
   }
 
   async workload(owner, week, now, assignments, tasks, tx) {
@@ -284,7 +298,8 @@ export class ScheduleService {
       throw new ScheduleError('VALIDATION_ERROR', 'tasks 必须是数组')
     }
     const otherPlans = await this.repository.otherActive?.(owner, week, tx) ?? []
-    return weeklyWorkload({ week, now, assignments, tasks, otherPlans })
+    const completedTasks = await this.completedTaskKeys(owner, tx)
+    return weeklyWorkload({ week, now, assignments, tasks, otherPlans, completedTasks })
   }
 
   async weekView(owner, week, assignments) {
@@ -295,10 +310,10 @@ export class ScheduleService {
     let currentGaps
     if (record?.status === 'ACTIVE') {
       const remaining = new Map(workload.tasks.map(t => [t.id, t.remainingMin]))
-      const eligible = new Set(workload.totals.map(row => row.id))
       const { tasks } = normalizeScheduleInput({ ...record.input, now })
       for (const task of tasks) {
-        if (eligible.has(task.assignmentId)) task.remainingMin = remaining.get(task.id) ?? 0
+        // 已完成、已由其他周预占或本次未覆盖的任务都不能再算进本周缺口。
+        task.remainingMin = remaining.get(task.id) ?? 0
       }
       currentGaps = summarizeSchedule({ tasks, items: record.current.items, nowMs: now }).gaps
     }
@@ -344,7 +359,13 @@ export class ScheduleService {
     const week = normalizeWeek(input.week, nowMs)
     // initialMin 只从服务端留存的任务读取。
     const raw = Array.isArray(input.tasks)
-      ? input.tasks.map(t => t && ({ ...t, initialMin: undefined, demandVersion: undefined })) : input.tasks
+      ? input.tasks.map(t => t && ({
+        ...t,
+        initialMin: undefined,
+        demandVersion: undefined,
+        // 规则基准只能由服务端从规则来源保存，不能信任客户端为手工任务伪造。
+        baseEstimateMin: undefined,
+      })) : input.tasks
     const workload = await this.workload(owner, week, nowMs, assignments, raw)
     if (!workload.assignments.length) {
       throw new ScheduleError('NO_WEEK_WORK', '本周没有待排作业。请检查截止日期或其他周的生效计划。', 422)
@@ -371,47 +392,7 @@ export class ScheduleService {
       availability,
       now: nowIso,
     }
-    let normalized = normalizeScheduleInput(source)
-
-    // 跨周汇总中已经完成的任务不再生成新时间块；若某份作业的任务全部完成，
-    // 连这份作业一起移除，避免规则规划器又为它自动补出任务。
-    if (typeof this.listCompletedTasks === 'function') {
-      const completed = await this.listCompletedTasks(owner)
-      const completedKeys = new Set(
-        (Array.isArray(completed) ? completed : [])
-          .filter(task => task && typeof task === 'object')
-          .map(task => `${task.assignmentId}\u0000${task.taskId}`),
-      )
-      if (completedKeys.size > 0) {
-        const keptTasks = normalized.tasks.filter(
-          task => !completedKeys.has(`${task.assignmentId}\u0000${task.id}`),
-        )
-        if (keptTasks.length === 0) {
-          throw new ScheduleError('ALL_TASKS_COMPLETED', '已确认的作业任务均已完成，无需再生成排期', 409)
-        }
-        const keptAssignmentIds = new Set(keptTasks.map(task => task.assignmentId))
-        const keptAssignments = assignments.filter(assignment =>
-          keptAssignmentIds.has(assignment.id),
-        )
-        const keptRawTasks = keptTasks.map(task => ({
-          id: task.id,
-          assignmentId: task.assignmentId,
-          title: task.title,
-          estimateMin: task.estimateMin,
-          remainingMin: task.remainingMin,
-          risk: task.risk,
-          estimateSource: task.estimateSource,
-          estimateBasis: task.estimateBasis,
-          baseEstimateMin: task.baseEstimateMin,
-        }))
-        source = {
-          ...source,
-          assignments: keptAssignments,
-          tasks: keptRawTasks,
-        }
-        normalized = normalizeScheduleInput(source)
-      }
-    }
+    const normalized = normalizeScheduleInput(source)
 
     const existing = await this.repository.findByOwnerWeek(owner, normalized.week)
     if (existing) {
@@ -522,10 +503,21 @@ export class ScheduleService {
       ? trusted.assignments ?? await this.readConfirmed?.(owner) ?? record.input.assignments
       : record.input.assignments
     const workload = full ? await this.workload(owner, record.week, nowMs, assignments, record.input.tasks) : null
+    const completedKeys = replanRequested ? await this.completedTaskKeys(owner) : []
+    const completedSet = new Set(completedKeys.map(key => `${key.assignmentId}\u0000${key.taskId}`))
+    // 部分日期重排不重新计算跨周工时，但同样不能把已完成任务重新交给规划器。
+    const partial = replanRequested && !full
+      ? filterCompletedTasks({
+        assignments,
+        tasks: record.input.tasks,
+        completedTasks: completedKeys,
+      })
+      : null
+    const originalInitial = new Map((record.input.tasks ?? []).map(task => [task.id, task.initialMin]))
     const normalized = normalizeScheduleInput({
       ...record.input,
-      assignments: workload?.assignments ?? assignments,
-      tasks: workload?.tasks ?? record.input.tasks,
+      assignments: workload?.assignments ?? partial?.assignments ?? assignments,
+      tasks: workload?.tasks ?? partial?.tasks ?? record.input.tasks,
       ...(weekly && {
         blocked: [...extraBlocks, ...weekly.blocked],
         availability: record.input.useStudyTemplate ? weekly.availability : record.input.availability,
@@ -537,6 +529,18 @@ export class ScheduleService {
     if (full) {
       record.input = { ...record.input, ...storedInput(normalized, workload.tasks), extraBlocks, plannedAt: nowIso,
         timetableVersion: profile?.version ?? 0 }
+    } else if (partial) {
+      // 保留草稿当前可用时间等字段，只刷新被完成过滤后的作业/任务，避免之后
+      // 接受草稿时 workload 仍看到已完成任务而误报 STALE_ASSIGNMENTS。
+      const filtered = storedInput(normalized, normalized.tasks.map(task => ({
+        id: task.id,
+        initialMin: originalInitial.get(task.id) ?? task.initialMin ?? task.remainingMin,
+      })))
+      record.input = {
+        ...record.input,
+        assignments: filtered.assignments,
+        tasks: filtered.tasks,
+      }
     }
     const taskMap = new Map(normalized.tasks.map(task => [task.id, task]))
     let items = structuredClone(record.current.items)
@@ -598,7 +602,8 @@ export class ScheduleService {
       const scopeDays = resolveReplan(body.replan)
       const scopeSet = scopeDays ? new Set(scopeDays) : null
       const kept = items.filter(
-        item => item.locked || (scopeSet && !scopeSet.has(dayKey(item.start))),
+        item => !completedSet.has(`${item.assignmentId}\u0000${item.taskId}`) &&
+          (item.locked || (scopeSet && !scopeSet.has(dayKey(item.start)))),
       )
       if (changed && weekly) {
         for (const item of kept) {
@@ -620,15 +625,18 @@ export class ScheduleService {
           throw new ScheduleError('FIXED_ITEM_CONFLICT', '「' + item.title + '」已过截止时间或已在其他周安排，请先解锁或移出。', 409)
         }
       }
-      const tasksForPlan = record.input.tasks.map(task => {
+      const tasksForPlan = normalized.tasks.map(task => {
         const base = task.remainingMin ?? task.estimateMin
         return {
           ...task,
           remainingMin: Math.max(0, base - (keptMinutes.get(task.id) ?? 0)),
         }
       })
+      // 使用过滤后的 assignments/tasks 重新规范化输入，避免全量重排之外
+      // 的路径继续用旧 record.input 把已完成作业自动拆回计划。
+      const planBase = storedInput(normalized, [])
       const plan = generatePlan({
-        ...record.input,
+        ...planBase,
         week: record.week,
         now: nowIso,
         tasks: tasksForPlan,
@@ -769,6 +777,21 @@ export class ScheduleService {
         taskId,
       })
     }
+    const currentTaskProgressVersion = await (this.repository.taskProgressVersion?.(
+      owner, task.assignmentId, task.id,
+    ) ?? 0)
+    // 同一任务的学习进度可能在其他周被修改；周级 progressVersion 发现不了，
+    // 因而预览和确认都携带跨所有周的 taskProgressVersion。
+    const providedTaskProgressVersion = confirm
+      ? (body.preview?.taskProgressVersion ?? body.taskProgressVersion)
+      : undefined
+    if (confirm && (!Number.isInteger(providedTaskProgressVersion) ||
+        providedTaskProgressVersion !== currentTaskProgressVersion)) {
+      throw new ScheduleError('PROGRESS_CONFLICT', '该任务的学习进度已变化，请刷新后重新预览。', 409, {
+        currentTaskProgressVersion,
+        providedTaskProgressVersion: providedTaskProgressVersion ?? null,
+      })
+    }
     if (!Number.isInteger(remainingMinutes) || remainingMinutes < 1 || remainingMinutes > 480) {
       throw new ScheduleError('VALIDATION_ERROR', '还需时间应为 1–480 分钟的整数。', 400)
     }
@@ -788,6 +811,7 @@ export class ScheduleService {
     })
     const preview = {
       version: record.version, timetableVersion: profile.version, taskId, remainingMinutes,
+      progressVersion, taskProgressVersion: currentTaskProgressVersion,
       futureMinutes: demand.futureMinutes, extraMinutes, previousGap, demandVersion,
       items: planned.items, gaps: planned.gaps, summary: planned.summary,
       changed: planned.items.length > 0 || extraMinutes !== previousGap,
@@ -805,6 +829,19 @@ export class ScheduleService {
     }
     // 取得用户行锁后，再检查其他周是否已经接手了同一任务。
     const validate = async tx => {
+      const latestTaskProgressVersion = await (
+        this.repository.lockTaskProgressVersion?.(owner, task.assignmentId, task.id, tx) ??
+        currentTaskProgressVersion
+      )
+      if (latestTaskProgressVersion !== currentTaskProgressVersion) {
+        throw new ScheduleError('PROGRESS_CONFLICT', '该任务的学习进度已变化，请刷新后重新预览。', 409, {
+          currentTaskProgressVersion: latestTaskProgressVersion,
+          providedTaskProgressVersion: currentTaskProgressVersion,
+        })
+      }
+      if (await this.taskIsCompleted(owner, task, tx)) {
+        throw new ScheduleError('TASK_COMPLETED', '该任务已标记完成，不能重排。', 409, { taskId })
+      }
       const current = this.clockNowMs()
       if (!isDeepStrictEqual(demand, await demandAt(current, tx)) ||
           planned.items.some(item => Date.parse(item.start) < current)) {

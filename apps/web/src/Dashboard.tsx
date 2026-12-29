@@ -38,15 +38,17 @@ const cases = [
   ['tight', '课时冲突与缺口', '仅周一可自习，增加空闲时段后重新排期。'],
   ['notice', '提醒送达与静音', '计划已生效，查看站内通知，修改规则和免打扰。'],
   ['mail', '邮箱验证与真实提醒', '先验证收件邮箱，再启用邮件并接受计划。只生成一条截止提醒。'],
+  ['progress', '学习进度与动态重排', '原估 100 分钟，已投入 65、还需 90 分钟；未来已排 30，预览只补排 60。'],
 ]
 type Data = { assignments: Assignment[]; aiAvailable: boolean; demo?: boolean }
-type Mode = { kind?: string; week?: string; fresh?: boolean }
+type Mode = { kind?: string; week?: string; now?: string; fresh?: boolean }
 export default function Dashboard() {
   const [page, setPage] = useState<Page>('plan')
   const [week, setWeek] = useState(monday())
   const [profile, setProfile] = useState<Profile>()
   const [account, setAccount] = useState<Account>()
   const [mailDemo, setMailDemo] = useState(false)
+  const [demoNow, setDemoNow] = useState<number>()
   const [data, setData] = useState<Data>()
   const [notices, setNotices] = useState<Reminder[]>([])
   const [error, setError] = useState('')
@@ -79,6 +81,7 @@ export default function Dashboard() {
           next = await api<Data>('assignments')
         }
         if (state.week) setWeek(state.week)
+        setDemoNow(state.now ? Date.parse(state.now) : undefined)
         setMailDemo(state.kind === 'mail')
         go(state.kind === 'mail' ? 'account' : kind === 'import' ? 'import' : kind === 'notice' ? 'reminders' : 'plan')
       }
@@ -161,7 +164,7 @@ export default function Dashboard() {
       {data && profile && account && !busy && (
         <div key={key}>
           {page === 'plan' && (
-            <SchedulePage {...{ week, setWeek, profile, go, refresh }} />
+            <SchedulePage {...{ week, setWeek, profile, go, refresh, now: demoNow }} />
           )}
           <div hidden={page !== 'import'}>
             <ImportPage

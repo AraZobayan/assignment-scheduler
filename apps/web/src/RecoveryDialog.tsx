@@ -10,6 +10,8 @@ type RecoveryPreview = Omit<Preview, 'assignmentIds'> & {
   extraMinutes: number
   previousGap: number
   demandVersion: number
+  progressVersion: number
+  taskProgressVersion: number
   changed: boolean
 }
 type Props = {

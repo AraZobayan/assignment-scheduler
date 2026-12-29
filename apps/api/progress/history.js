@@ -30,68 +30,36 @@ function itemEndMs(item) {
   return Number.isFinite(value) ? value : 0
 }
 
+function compareRows(a, b, itemsByBlock) {
+  const aItem = itemsByBlock.get(blockKey(a.scheduleId, a.itemId))
+  const bItem = itemsByBlock.get(blockKey(b.scheduleId, b.itemId))
+  return (
+    itemEndMs(aItem) - itemEndMs(bItem) ||
+    String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')) ||
+    String(a.scheduleId ?? '').localeCompare(String(b.scheduleId ?? '')) ||
+    String(a.itemId).localeCompare(String(b.itemId))
+  )
+}
+
+/**
+ * 个性化估时使用的规则基线。只有规则规划器产生的任务才有资格进入历史样本；
+ * 手工估时（包括客户端自行携带的 baseEstimateMin）不能作为规则基准。
+ */
 function baselineMinutes(task) {
+  if (task?.estimateSource !== 'rules') return null
   if (Number.isInteger(task?.baseEstimateMin) && task.baseEstimateMin > 0) {
     return task.baseEstimateMin
   }
-  // 兼容还没写 baseEstimateMin 的历史已确认任务：只接受规则估算来源，
-  // 手工填写或从客户端直接传入的 estimateMin 不作为规则基线。
-  if (task?.estimateSource === 'rules' && Number.isInteger(task.estimateMin) && task.estimateMin > 0) {
+  // 兼容还没写 baseEstimateMin 的历史规则任务。
+  if (Number.isInteger(task?.estimateMin) && task.estimateMin > 0) {
     return task.estimateMin
   }
   return null
 }
 
-/**
- * 供组员 B 的按剩余工时重排功能读取的“已完成任务”列表。
- * 每个作业任务只返回一行，跨周和重排后仍不会重复；未完成、只标记“本次未做”、
- * 没有规则基线或实际投入为 0 的任务不纳入。
- *
- * 完成状态在实际投入的所有生效周之间统一判断：取时间块结束时间最晚的
- * 学习结果，不能因为某一周较早的记录是 done，就忽略之后周次的未完成记录。
- */
-export async function isTaskCompleted(db, owner, assignmentId, taskId) {
-  if (!isUuid(owner) || !assignmentId || !taskId) return false
-  const scheduleResult = await db.query(
-    `SELECT * FROM schedules WHERE owner_id = $1 AND status = 'ACTIVE' ORDER BY week`,
-    [owner],
-  )
-  if (scheduleResult.rows.length === 0) return false
-  const activeIds = new Set(scheduleResult.rows.map(row => String(row.id)))
-  const itemsByBlock = new Map()
-  for (const raw of scheduleResult.rows) {
-    const record = rowToRecord(raw)
-    const current = asObject(record.current, { items: [] })
-    const history = asObject(record.history, [])
-    for (const snapshot of [current, ...history]) {
-      for (const item of snapshot?.items ?? []) {
-        itemsByBlock.set(blockKey(record.id, item.id), item)
-      }
-    }
-  }
-  const progressResult = await db.query(
-    `SELECT * FROM task_progress
-     WHERE owner_id = $1 AND assignment_id = $2 AND task_id = $3`,
-    [owner, assignmentId, taskId],
-  )
-  const rows = progressResult.rows.map(rowToProgress).filter(row => activeIds.has(row.scheduleId))
-  if (rows.length === 0) return false
-  const latest = rows.sort((a, b) => {
-    const aItem = itemsByBlock.get(blockKey(a.scheduleId, a.itemId))
-    const bItem = itemsByBlock.get(blockKey(b.scheduleId, b.itemId))
-    return (
-      itemEndMs(aItem) - itemEndMs(bItem) ||
-      String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')) ||
-      String(a.scheduleId ?? '').localeCompare(String(b.scheduleId ?? '')) ||
-      String(a.itemId).localeCompare(String(b.itemId))
-    )
-  }).at(-1)
-  return latest?.status === 'done'
-}
-
-export async function listCompletedTasks(db, owner) {
-  if (!isUuid(owner)) return []
-  const scheduleResult = await db.query(
+async function loadActiveProgress(db, owner, executor) {
+  if (!isUuid(owner)) return { activeRecords: [], rows: [] }
+  const scheduleResult = await executor.query(
     `SELECT * FROM schedules
      WHERE owner_id = $1 AND status = 'ACTIVE'
      ORDER BY week, accepted_at, created_at`,
@@ -104,18 +72,19 @@ export async function listCompletedTasks(db, owner) {
     record.history = asObject(record.history, [])
     return record
   })
+  if (activeRecords.length === 0) return { activeRecords, rows: [] }
   const activeIds = new Set(activeRecords.map(record => record.id))
-  if (activeIds.size === 0) return []
-
-  const progressResult = await db.query(
+  const progressResult = await executor.query(
     'SELECT * FROM task_progress WHERE owner_id = $1 ORDER BY recorded_at, item_id',
     [owner],
   )
   const rows = progressResult.rows
     .map(rowToProgress)
     .filter(row => activeIds.has(row.scheduleId))
-  if (rows.length === 0) return []
+  return { activeRecords, rows }
+}
 
+function latestProgressByTask(activeRecords, rows) {
   const itemsByBlock = new Map()
   const taskMeta = new Map()
   const courseByAssignment = new Map()
@@ -133,8 +102,8 @@ export async function listCompletedTasks(db, owner) {
     for (const task of record.input.tasks ?? []) {
       const key = taskKey(task.assignmentId, task.id)
       const previous = taskMeta.get(key)
-      // 优先保留带有规则基准的任务元数据；没有 baseEstimateMin 时仍保留
-      // 原始 estimateSource，交给 baselineMinutes 判断是否为历史规则估时。
+      // 优先保留带规则基准的任务元数据；如果没有规则基线也保留一份，
+      // 是否进入历史样本由 baselineMinutes 根据来源决定。
       if (!previous || baselineMinutes(task) != null || baselineMinutes(previous) == null) {
         taskMeta.set(key, task)
       }
@@ -148,19 +117,54 @@ export async function listCompletedTasks(db, owner) {
     rowsByTask.get(key).push(row)
   }
 
-  const completed = []
+  const latestByTask = new Map()
   for (const [key, related] of rowsByTask) {
-    const sorted = [...related].sort((a, b) => {
-      const aItem = itemsByBlock.get(blockKey(a.scheduleId, a.itemId))
-      const bItem = itemsByBlock.get(blockKey(b.scheduleId, b.itemId))
-      return (
-        itemEndMs(aItem) - itemEndMs(bItem) ||
-        String(a.recordedAt ?? '').localeCompare(String(b.recordedAt ?? '')) ||
-        String(a.scheduleId ?? '').localeCompare(String(b.scheduleId ?? '')) ||
-        String(a.itemId).localeCompare(String(b.itemId))
-      )
-    })
-    const latest = sorted[sorted.length - 1]
+    const sorted = [...related].sort((a, b) => compareRows(a, b, itemsByBlock))
+    latestByTask.set(key, { latest: sorted[sorted.length - 1], related })
+  }
+  return { itemsByBlock, taskMeta, courseByAssignment, latestByTask, activeById: new Map(activeRecords.map(r => [r.id, r])) }
+}
+
+/**
+ * 排期过滤使用的完成键：不关心估时来源，只要该任务所有生效周的最新学习结果是
+ * 已完成，就不能继续排期。手工估时任务也适用。
+ */
+export async function listCompletedTaskKeys(db, owner, executor = db) {
+  const { activeRecords, rows } = await loadActiveProgress(db, owner, executor)
+  if (rows.length === 0) return []
+  const { latestByTask } = latestProgressByTask(activeRecords, rows)
+  const keys = []
+  for (const { latest } of latestByTask.values()) {
+    if (latest?.status !== 'done') continue
+    keys.push({ assignmentId: latest.assignmentId, taskId: latest.taskId })
+  }
+  return keys.sort((a, b) =>
+    taskKey(a.assignmentId, a.taskId).localeCompare(taskKey(b.assignmentId, b.taskId)),
+  )
+}
+
+export async function isTaskCompleted(db, owner, assignmentId, taskId, executor = db) {
+  if (!assignmentId || !taskId) return false
+  const keys = await listCompletedTaskKeys(db, owner, executor)
+  return keys.some(task => task.assignmentId === assignmentId && task.taskId === taskId)
+}
+
+/**
+ * 供组员 B 的个性化估时读取的“已完成规则任务”列表。
+ * 每个作业任务只返回一行，跨周和重排后仍不会重复；未完成、只标记“本次未做”、
+ * 没有规则基线或实际投入为 0 的任务不纳入。手工估时任务即使已完成也不进入本列表。
+ *
+ * 完成状态在实际投入的所有生效周之间统一判断：取时间块结束时间最晚的
+ * 学习结果，不能因为某一周较早的记录是 done，就忽略之后周次的未完成记录。
+ */
+export async function listCompletedTasks(db, owner, executor = db) {
+  const { activeRecords, rows } = await loadActiveProgress(db, owner, executor)
+  if (rows.length === 0) return []
+  const { taskMeta, courseByAssignment, latestByTask, activeById } =
+    latestProgressByTask(activeRecords, rows)
+
+  const completed = []
+  for (const [key, { latest, related }] of latestByTask) {
     if (latest.status !== 'done') continue
 
     const task = taskMeta.get(key)
@@ -169,7 +173,7 @@ export async function listCompletedTasks(db, owner) {
     if (baseline == null) continue
     const actualMinutes = related.reduce((sum, row) => sum + row.actualMinutes, 0)
     if (actualMinutes <= 0) continue
-    const record = activeRecords.find(candidate => candidate.id === latest.scheduleId)
+    const record = activeById.get(latest.scheduleId)
     completed.push({
       assignmentId: latest.assignmentId,
       taskId: latest.taskId,

@@ -7,7 +7,7 @@ import { ReminderService } from '../reminders/service.js'
 import { reminderRoutes } from '../reminders/routes.js'
 import { PgScheduleRepository } from './repository.js'
 import { ProgressService } from '../progress/service.js'
-import { isTaskCompleted, listCompletedTasks } from '../progress/history.js'
+import { listCompletedTaskKeys } from '../progress/history.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -48,14 +48,9 @@ export async function scheduleRoutes(app, options = {}) {
       listAssignments: options.listAssignments,
       readConfirmed: options.readConfirmed,
       getAvailability: options.getAvailability,
-      listCompletedTasks:
-        options.listCompletedTasks ??
-        (database ? owner => listCompletedTasks(database, owner) : undefined),
-      isTaskCompleted:
-        options.isTaskCompleted ??
-        (database
-          ? (owner, assignmentId, taskId) => isTaskCompleted(database, owner, assignmentId, taskId)
-          : undefined),
+      listCompletedTaskKeys:
+        options.listCompletedTaskKeys ??
+        (database ? (owner, tx) => listCompletedTaskKeys(database, owner, tx) : undefined),
       timetable: database ? owner => getTimetable(database, owner) : undefined,
       now: options.now,
     })

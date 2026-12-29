@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { openDatabase } from './database.js'
 import { ProgressService } from './progress/service.js'
-import { listCompletedTasks } from './progress/history.js'
+import { listCompletedTaskKeys, listCompletedTasks } from './progress/history.js'
 import { PgScheduleRepository } from './schedules/repository.js'
 import { ScheduleError } from './schedules/scheduler.js'
 import { ScheduleService } from './schedules/service.js'
@@ -90,22 +90,35 @@ async function setup(t, options = {}) {
   const database = await openDatabase()
   t.after(() => database.close())
   const repository = new PgScheduleRepository(database)
+  let clock = new Date('2027-02-08T00:50:00.000Z')
+  const now = () => new Date(clock)
   const scheduleService = new ScheduleService({
     repository,
-    listCompletedTasks: owner => listCompletedTasks(database, owner),
-    now: () => new Date('2027-02-08T00:50:00.000Z'),
+    listCompletedTaskKeys: (owner, tx) => listCompletedTaskKeys(database, owner, tx),
+    now,
   })
-  const progressService = new ProgressService({ database, scheduleRepository: repository })
+  const progressService = new ProgressService({ database, scheduleRepository: repository, now })
   const owner = randomUUID()
-  const input = buildInput(options)
+  const input = options.input ?? buildInput(options)
   const draft = await scheduleService.generate(owner, input, {
     assignments: input.assignments,
   })
+  clock = new Date('2027-02-08T00:55:00.000Z')
   const accepted = await scheduleService.accept(owner, draft.id, {
     version: draft.version,
-    now: '2027-02-08T00:55:00.000Z',
   })
-  return { database, repository, scheduleService, progressService, owner, draft, accepted }
+  return {
+    database,
+    repository,
+    scheduleService,
+    progressService,
+    owner,
+    draft,
+    accepted,
+    setClock(value) {
+      clock = new Date(value)
+    },
+  }
 }
 
 async function expectCode(promise, code, statusCode = 409) {
@@ -121,10 +134,11 @@ async function expectCode(promise, code, statusCode = 409) {
 }
 
 test('学习反馈：累计投入、幂等重提、修改记录与完成任务汇总', async t => {
-  const { database, progressService, owner, draft } = await setup(t)
+  const { database, progressService, scheduleService, owner, draft, setClock } = await setup(t)
   const [first, second] = draft.items
   assert.equal(first.minutes, 120)
   assert.equal(second.minutes, 75)
+  setClock('2027-02-08T01:30:00.000Z')
 
   const firstBody = {
     scheduleVersion: 1,
@@ -132,7 +146,6 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
     actualMinutes: 65,
     remainingMinutes: 90,
     status: 'partial',
-    now: '2027-02-08T01:30:00.000Z',
   }
   const saved = await progressService.record(owner, draft.id, first.id, firstBody)
   assert.equal(saved.progressVersion, 1)
@@ -154,13 +167,13 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
   assert.equal(edited.tasks[0].actualMinutes, 60)
   assert.equal(edited.tasks[0].remainingMinutes, 90)
 
+  setClock('2027-02-08T03:05:00.000Z')
   const done = await progressService.record(owner, draft.id, second.id, {
     scheduleVersion: 1,
     revision: 0,
     actualMinutes: 95,
     remainingMinutes: 0,
     status: 'done',
-    now: '2027-02-08T03:05:00.000Z',
   })
   assert.equal(done.progressVersion, 3)
   assert.equal(done.tasks[0].actualMinutes, 155)
@@ -191,12 +204,11 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
 
   // 已完成任务再修改其他时间块也必须显式确认；取消则不改变任何记录。
   await expectCode(
-    progressService.previewRecovery(owner, draft.id, {
-      scheduleVersion: 1,
+    scheduleService.recover(owner, draft.id, {
+      version: 1,
       progressVersion: 3,
       taskId: 't1',
       remainingMinutes: 90,
-      now: '2027-02-08T03:10:00.000Z',
     }),
     'TASK_COMPLETED',
   )
@@ -207,7 +219,6 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
       actualMinutes: 100,
       remainingMinutes: 15,
       status: 'partial',
-      now: '2027-02-08T03:10:00.000Z',
     }),
     'COMPLETION_CONFIRMATION_REQUIRED',
   )
@@ -219,7 +230,6 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
     remainingMinutes: 15,
     status: 'partial',
     confirmCompleted: true,
-    now: '2027-02-08T03:10:00.000Z',
   })
   assert.equal(changed.progressVersion, 4)
   assert.equal(changed.tasks[0].actualMinutes, 160)
@@ -235,7 +245,7 @@ test('学习反馈：累计投入、幂等重提、修改记录与完成任务�
 })
 
 test('学习反馈：输入校验、未开始时间块、版本冲突和用户隔离', async t => {
-  const { progressService, scheduleService, repository, owner, draft, database } = await setup(t)
+  const { progressService, scheduleService, repository, owner, draft, database, setClock } = await setup(t)
   t.after(() => database.close())
   const [first, second] = draft.items
   const base = {
@@ -244,7 +254,6 @@ test('学习反馈：输入校验、未开始时间块、版本冲突和用户�
     actualMinutes: 30,
     remainingMinutes: 60,
     status: 'partial',
-    now: '2027-02-08T01:30:00.000Z',
   }
 
   await expectCode(progressService.record(randomUUID(), draft.id, first.id, base), 'SCHEDULE_NOT_FOUND', 404)
@@ -296,18 +305,17 @@ test('学习反馈：输入校验、未开始时间块、版本冲突和用户�
     progressService.record(owner, draft.id, first.id, { ...base, scheduleVersion: 99 }),
     'VERSION_CONFLICT',
   )
+  // 服务器时钟还在 00:55；请求体伪造一个已开始的 now 也不能绕过时间检查。
   await expectCode(
     progressService.record(owner, draft.id, first.id, {
       ...base,
-      now: '2027-02-08T00:00:00.000Z',
+      now: '2027-02-08T01:30:00.000Z',
     }),
     'BLOCK_NOT_STARTED',
   )
+  setClock('2027-02-08T01:30:00.000Z')
   await expectCode(
-    progressService.record(owner, draft.id, second.id, {
-      ...base,
-      now: '2027-02-08T01:30:00.000Z',
-    }),
+    progressService.record(owner, draft.id, second.id, base),
     'BLOCK_NOT_STARTED',
   )
   await expectCode(
@@ -323,10 +331,7 @@ test('学习反馈：输入校验、未开始时间块、版本冲突和用户�
   })
   const draftRepoRecord = await repository.get(draftRecord.id)
   await expectCode(
-    progressService.record(draftOwner, draftRecord.id, draftRepoRecord.current.items[0].id, {
-      ...base,
-      now: '2027-02-08T02:00:00.000Z',
-    }),
+    progressService.record(draftOwner, draftRecord.id, draftRepoRecord.current.items[0].id, base),
     'SCHEDULE_NOT_ACTIVE',
   )
   const draftSummary = await progressService.get(draftOwner, draftRecord.id)
@@ -337,8 +342,14 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
   const database = await openDatabase()
   t.after(() => database.close())
   const repository = new PgScheduleRepository(database)
-  const scheduleService = new ScheduleService({ repository })
-  const progressService = new ProgressService({ database, scheduleRepository: repository })
+  let clock = new Date('2027-02-08T00:50:00.000Z')
+  const now = () => new Date(clock)
+  const scheduleService = new ScheduleService({
+    repository,
+    listCompletedTaskKeys: (owner, tx) => listCompletedTaskKeys(database, owner, tx),
+    now,
+  })
+  const progressService = new ProgressService({ database, scheduleRepository: repository, now })
   const owner = randomUUID()
   const input = {
     week: '2027-02-08',
@@ -374,11 +385,10 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
   }
   const draft = await scheduleService.generate(owner, input, { assignments: input.assignments })
   assert.deepEqual(draft.items.map(item => item.minutes), [60, 30])
-  await scheduleService.accept(owner, draft.id, {
-    version: draft.version,
-    now: '2027-02-08T00:55:00.000Z',
-  })
+  clock = new Date('2027-02-08T00:55:00.000Z')
+  await scheduleService.accept(owner, draft.id, { version: draft.version })
   const [first, second] = draft.items
+  clock = new Date('2027-02-08T01:30:00.000Z')
 
   await progressService.record(owner, draft.id, first.id, {
     scheduleVersion: 1,
@@ -386,27 +396,21 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
     actualMinutes: 65,
     remainingMinutes: 90,
     status: 'partial',
-    now: '2027-02-08T01:30:00.000Z',
   })
-  const preview = await progressService.previewRecovery(owner, draft.id, {
-    scheduleVersion: 1,
+  clock = new Date('2027-02-08T01:35:00.000Z')
+  const preview = await scheduleService.recover(owner, draft.id, {
+    version: 1,
     progressVersion: 1,
     taskId: 't1',
     remainingMinutes: 90,
-    now: '2027-02-08T01:35:00.000Z',
   })
-  assert.equal(preview.scheduleVersion, 1)
+  assert.equal(preview.version, 1)
   assert.equal(preview.progressVersion, 1)
-  assert.deepEqual(preview.removedItemIds, [])
-  assert.equal(preview.existingFutureMinutes, 30)
-  assert.equal(preview.additionalMinutes, 60)
-  assert.equal(preview.items.length, 3)
-  assert.equal(preview.items[0].id, first.id)
-  assert.equal(preview.items[1].id, second.id)
-  assert.equal(preview.items[1].minutes, 30)
-  const added = preview.items.find(item => item.id !== first.id && item.id !== second.id)
-  assert.ok(added)
-  assert.equal(added.minutes, 60)
+  assert.equal(preview.futureMinutes, 55)
+  assert.equal(preview.extraMinutes, 35)
+  assert.equal(preview.items.length, 1)
+  const added = preview.items[0]
+  assert.equal(added.minutes, 35)
   assert.equal(new Date(added.start).toISOString(), '2027-02-08T02:30:00.000Z')
 
   // 预览只是计算，不能修改当前排期。
@@ -422,40 +426,36 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
     actualMinutes: 70,
     remainingMinutes: 85,
     status: 'partial',
-    now: '2027-02-08T01:40:00.000Z',
   })
   await expectCode(
-    progressService.confirmRecovery(owner, draft.id, {
-      scheduleVersion: 1,
+    scheduleService.recover(owner, draft.id, {
+      version: 1,
       progressVersion: 1,
       taskId: 't1',
       remainingMinutes: 90,
-      now: '2027-02-08T01:45:00.000Z',
-    }),
+      preview,
+    }, true),
     'PROGRESS_CONFLICT',
   )
 
-  const freshPreview = await progressService.previewRecovery(owner, draft.id, {
-    scheduleVersion: 1,
+  clock = new Date('2027-02-08T01:45:00.000Z')
+  const freshPreview = await scheduleService.recover(owner, draft.id, {
+    version: 1,
     progressVersion: 2,
     taskId: 't1',
     remainingMinutes: 85,
-    now: '2027-02-08T01:45:00.000Z',
   })
-  const addedFresh = freshPreview.items.find(
-    item => item.id !== first.id && item.id !== second.id,
-  )
-  assert.equal(freshPreview.existingFutureMinutes, 30)
-  assert.equal(freshPreview.additionalMinutes, 55)
-  assert.equal(addedFresh.minutes, 55)
+  assert.equal(freshPreview.futureMinutes, 45)
+  assert.equal(freshPreview.extraMinutes, 40)
+  assert.equal(freshPreview.items[0].minutes, 40)
 
-  const confirmed = await progressService.confirmRecovery(owner, draft.id, {
-    scheduleVersion: 1,
+  const confirmed = await scheduleService.recover(owner, draft.id, {
+    version: 1,
     progressVersion: 2,
     taskId: 't1',
     remainingMinutes: 85,
-    now: '2027-02-08T01:50:00.000Z',
-  })
+    preview: freshPreview,
+  }, true)
   assert.equal(confirmed.status, 'ACTIVE')
   assert.equal(confirmed.version, 2)
   assert.equal(confirmed.currentVersion, 2)
@@ -465,12 +465,13 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
   assert.equal(confirmed.items[1].id, second.id)
   assert.equal(
     confirmed.items.find(item => item.id !== first.id && item.id !== second.id).minutes,
-    55,
+    40,
   )
 
   const record = await repository.get(draft.id)
   assert.equal(record.history.length, 2)
-  assert.equal(record.input.tasks[0].remainingMin, 85)
+  assert.equal(record.input.tasks[0].initialMin, 130)
+  assert.equal(record.input.tasks[0].demandVersion, 1)
   const progress = await progressService.get(owner, draft.id)
   assert.equal(progress.scheduleVersion, 2)
   assert.equal(progress.tasks[0].actualMinutes, 70)
@@ -479,29 +480,35 @@ test('按剩余工时重排：扣除未来已排时间，只追加差额，预�
 
   // 过期排期版本再次确认也必须 409。
   await expectCode(
-    progressService.confirmRecovery(owner, draft.id, {
-      scheduleVersion: 1,
+    scheduleService.recover(owner, draft.id, {
+      version: 1,
       progressVersion: 2,
       taskId: 't1',
       remainingMinutes: 85,
-      now: '2027-02-08T01:55:00.000Z',
-    }),
+      preview: freshPreview,
+    }, true),
     'VERSION_CONFLICT',
   )
 })
 
 test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时和完成状态', async t => {
-  const { scheduleService, progressService, owner, draft } = await setup(t, { oneSlot: true })
+  const { scheduleService, progressService, owner, draft, setClock } = await setup(t, { oneSlot: true })
   assert.equal(draft.items.length, 1)
   assert.equal(draft.items[0].minutes, 60)
   const first = draft.items[0]
+  setClock('2027-02-08T01:30:00.000Z')
   await progressService.record(owner, draft.id, first.id, {
     scheduleVersion: 1,
     revision: 0,
     actualMinutes: 65,
     remainingMinutes: 90,
     status: 'partial',
-    now: '2027-02-08T01:30:00.000Z',
+  })
+  const staleWeek1Preview = await scheduleService.recover(owner, draft.id, {
+    version: 1,
+    progressVersion: 1,
+    taskId: 't1',
+    remainingMinutes: 90,
   })
 
   const base = buildInput()
@@ -528,10 +535,7 @@ test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时�
   })
   assert.equal(week2.items.length, 1)
   assert.equal(week2.items[0].minutes, 120)
-  await scheduleService.accept(owner, week2.id, {
-    version: week2.version,
-    now: '2027-02-08T00:55:00.000Z',
-  })
+  await scheduleService.accept(owner, week2.id, { version: week2.version })
 
   const carried = await progressService.get(owner, week2.id)
   assert.equal(carried.tasks[0].taskId, 't1')
@@ -540,26 +544,39 @@ test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时�
   assert.equal(carried.tasks[0].hasFeedback, true)
 
   const next = week2.items[0]
+  setClock('2027-02-15T01:30:00.000Z')
   const updated = await progressService.record(owner, week2.id, next.id, {
     scheduleVersion: week2.version,
     revision: 0,
     actualMinutes: 15,
     remainingMinutes: 75,
     status: 'partial',
-    now: '2027-02-15T01:30:00.000Z',
   })
   assert.equal(updated.tasks[0].actualMinutes, 80)
   assert.equal(updated.tasks[0].remainingMinutes, 75)
   assert.equal(updated.items[0].feedback.effective, true)
 
+  // 第二周修改了同一任务的学习反馈后，第一周的旧重排预览也不能再确认。
+  // 第一周的周级 progressVersion 没有变化，必须依靠任务级进度版本来发现。
+  await expectCode(
+    scheduleService.recover(owner, draft.id, {
+      version: 1,
+      progressVersion: 1,
+      taskId: 't1',
+      remainingMinutes: 90,
+      preview: staleWeek1Preview,
+    }, true),
+    'PROGRESS_CONFLICT',
+  )
+
   // 后补修改第一周的记录会增加累计实际，但不能用较早时间块覆盖第二周的剩余工时。
+  setClock('2027-02-15T02:00:00.000Z')
   const revised = await progressService.record(owner, draft.id, first.id, {
     scheduleVersion: 1,
     revision: 1,
     actualMinutes: 70,
     remainingMinutes: 80,
     status: 'partial',
-    now: '2027-02-15T02:00:00.000Z',
   })
   assert.equal(revised.tasks[0].actualMinutes, 85)
   assert.equal(revised.tasks[0].remainingMinutes, 75)
@@ -567,23 +584,24 @@ test('学习反馈：跨周汇总累计实际、最近记录决定剩余工时�
 })
 
 test('下周生成排期时不再把已完成任务排入', async t => {
-  const { progressService, scheduleService, owner, draft, database } = await setup(t, {
+  const { progressService, scheduleService, owner, draft, database, setClock } = await setup(t, {
     twoTasks: true,
     oneSlot: true,
   })
   const [first] = draft.items
   assert.equal(first.taskId, 't1')
   assert.equal(first.minutes, 60)
+  setClock('2027-02-08T01:05:00.000Z')
   await progressService.record(owner, draft.id, first.id, {
     scheduleVersion: 1,
     revision: 0,
     actualMinutes: 60,
     remainingMinutes: 0,
     status: 'done',
-    now: '2027-02-08T01:05:00.000Z',
   })
   const completed = await listCompletedTasks(database, owner)
   assert.deepEqual(completed.map(task => task.taskId), ['t1'])
+  assert.deepEqual((await listCompletedTaskKeys(database, owner)).map(task => task.taskId), ['t1'])
 
   const input = buildInput({ twoTasks: true })
   input.week = '2027-02-15'
@@ -601,5 +619,183 @@ test('下周生成排期时不再把已完成任务排入', async t => {
   assert.deepEqual(
     next.estimates.map(task => task.taskId),
     ['t2'],
+  )
+})
+
+test('已完成任务在所有排期入口统一过滤：周查询、部分/全量重排、接受与下一周生成', async t => {
+  const input = buildInput({ twoTasks: true, oneSlot: true })
+  const { scheduleService, progressService, owner, draft, setClock } = await setup(t, { input })
+
+  const week2Input = {
+    ...buildInput({ twoTasks: true, oneSlot: true }),
+    week: '2027-02-15',
+    availability: [
+      {
+        id: 'w2-1',
+        start: '2027-02-15T09:00:00',
+        end: '2027-02-15T11:00:00',
+        confidence: 'confirmed',
+      },
+    ],
+  }
+  week2Input.assignments[0].dueAt = '2027-02-20T23:59:00'
+  const week2 = await scheduleService.generate(owner, week2Input, {
+    assignments: week2Input.assignments,
+  })
+  assert.ok(week2.items.some(item => item.taskId === 't1'))
+
+  setClock('2027-02-08T01:05:00.000Z')
+  await progressService.record(owner, draft.id, draft.items[0].id, {
+    scheduleVersion: 1,
+    revision: 0,
+    actualMinutes: 60,
+    remainingMinutes: 0,
+    status: 'done',
+  })
+
+  const workload = await scheduleService.workload(
+    owner, input.week, Date.parse('2027-02-08T01:05:00.000Z'), input.assignments, input.tasks,
+  )
+  assert.deepEqual(workload.tasks.map(task => task.id), ['t2'])
+  const view = await scheduleService.weekView(owner, input.week, input.assignments)
+  assert.ok((view.currentGaps ?? []).every(gap => gap.taskId !== 't1'))
+
+  const partial = await scheduleService.patch(owner, week2.id, {
+    version: week2.version,
+    replan: { days: ['2027-02-15'] },
+  })
+  assert.ok(!partial.items.some(item => item.taskId === 't1'))
+  assert.ok(partial.items.some(item => item.taskId === 't2'))
+  assert.deepEqual(partial.estimates.map(task => task.taskId), ['t2'])
+
+  const full = await scheduleService.patch(owner, week2.id, {
+    version: partial.version,
+    replan: true,
+  })
+  assert.ok(!full.items.some(item => item.taskId === 't1'))
+  assert.ok(full.items.some(item => item.taskId === 't2'))
+  assert.deepEqual(full.estimates.map(task => task.taskId), ['t2'])
+
+  const accepted = await scheduleService.accept(owner, week2.id, { version: full.version })
+  assert.equal(accepted.status, 'ACTIVE')
+  assert.ok(!accepted.items.some(item => item.taskId === 't1'))
+})
+
+test('反馈剩余工时超过原估时：确认保留重排需求后，下周生成不丢失 initialMin/demandVersion', async t => {
+  const single = buildInput({ oneSlot: false })
+  const input = {
+    ...single,
+    availability: [
+      {
+        id: 's1',
+        start: '2027-02-08T09:00:00',
+        end: '2027-02-08T11:00:00',
+        confidence: 'confirmed',
+      },
+    ],
+    tasks: [{ ...single.tasks[0], estimateMin: 100, remainingMin: 100 }],
+  }
+  const { scheduleService, progressService, repository, owner, draft, setClock } = await setup(t, { input })
+  assert.equal(draft.items.length, 1)
+  assert.equal(draft.items[0].minutes, 100)
+
+  setClock('2027-02-08T04:00:00.000Z')
+  const saved = await progressService.record(owner, draft.id, draft.items[0].id, {
+    scheduleVersion: 1,
+    revision: 0,
+    actualMinutes: 300,
+    remainingMinutes: 180,
+    status: 'partial',
+  })
+  assert.equal(saved.tasks[0].remainingMinutes, 180)
+
+  const body = { version: 1, progressVersion: 1, taskId: 't1', remainingMinutes: 180 }
+  const preview = await scheduleService.recover(owner, draft.id, body)
+  assert.equal(preview.futureMinutes, 0)
+  assert.equal(preview.extraMinutes, 180)
+  assert.equal(preview.summary.unscheduledMinutes, 180)
+  const confirmed = await scheduleService.recover(owner, draft.id, { ...body, preview }, true)
+  assert.equal(confirmed.version, 2)
+  assert.ok(confirmed.gaps.some(gap => gap.taskId === 't1' && gap.remainingMinutes === 180))
+  const stored = await repository.get(draft.id)
+  assert.equal(stored.input.tasks[0].initialMin, 280)
+  assert.equal(stored.input.tasks[0].remainingMin, 280)
+  assert.equal(stored.input.tasks[0].demandVersion, 1)
+
+  // 客户端下周仍然只发送原估时。服务端必须保留本周确认过的 280/180 需求。
+  const nextWeekInput = {
+    ...input,
+    week: '2027-02-15',
+    availability: [
+      { id: 'w2-1', start: '2027-02-15T09:00:00', end: '2027-02-15T11:00:00', confidence: 'confirmed' },
+      { id: 'w2-2', start: '2027-02-15T11:00:00', end: '2027-02-15T13:00:00', confidence: 'confirmed' },
+    ],
+    tasks: [single.tasks[0]],
+  }
+  const next = await scheduleService.generate(owner, nextWeekInput, {
+    assignments: nextWeekInput.assignments,
+  })
+  assert.equal(next.week, '2027-02-15')
+  assert.ok(next.items.every(item => item.taskId === 't1'))
+  assert.equal(next.items.reduce((sum, item) => sum + item.minutes, 0), 180)
+  const estimate = next.estimates.find(task => task.taskId === 't1')
+  assert.equal(estimate.remainingMin, 180)
+})
+
+test('历史样本严格认可规则基线：手工估时任务完成后不再排期，也不进入 listCompletedTasks', async t => {
+  const base = buildInput({ oneSlot: true })
+  const input = {
+    ...base,
+    tasks: [
+      {
+        ...base.tasks[0],
+        estimateMin: 100,
+        remainingMin: 60,
+        estimateSource: 'provided',
+        estimateBasis: '手工估时',
+        baseEstimateMin: 100,
+      },
+    ],
+  }
+  const { scheduleService, progressService, owner, draft, database, setClock } = await setup(t, { input })
+  assert.equal(draft.items[0].minutes, 60)
+
+  setClock('2027-02-08T01:05:00.000Z')
+  await progressService.record(owner, draft.id, draft.items[0].id, {
+    scheduleVersion: 1,
+    revision: 0,
+    actualMinutes: 60,
+    remainingMinutes: 0,
+    status: 'done',
+  })
+
+  // 无论客户端怎么伪造 baseEstimateMin，手工估时都不能进入历史样本。
+  assert.deepEqual(await listCompletedTasks(database, owner), [])
+  const keys = await listCompletedTaskKeys(database, owner)
+  assert.deepEqual(keys.map(task => task.taskId), ['t1'])
+
+  const workload = await scheduleService.workload(
+    owner, input.week, Date.parse('2027-02-08T01:05:00.000Z'), input.assignments, input.tasks,
+  )
+  assert.deepEqual(workload.tasks, [])
+
+  const nextWeekInput = {
+    ...input,
+    week: '2027-02-15',
+    assignments: [{ ...base.assignments[0], dueAt: '2027-02-20T23:59:00' }],
+    availability: [
+      {
+        id: 'w2-1',
+        start: '2027-02-15T09:00:00',
+        end: '2027-02-15T11:00:00',
+        confidence: 'confirmed',
+      },
+    ],
+    tasks: [{ ...input.tasks[0], remainingMin: 40, baseEstimateMin: 100 }],
+  }
+  await expectCode(
+    scheduleService.generate(owner, nextWeekInput, { assignments: nextWeekInput.assignments }),
+    'NO_WEEK_WORK',
+    422,
   )
 })
