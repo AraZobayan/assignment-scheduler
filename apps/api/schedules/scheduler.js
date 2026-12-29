@@ -1,4 +1,4 @@
-import { planTasksForAssignments } from './planner.js'
+import { planTasksForAssignments, ruleBaselineMinutes } from './planner.js'
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
@@ -314,6 +314,7 @@ export function normalizeScheduleInput(input = {}) {
       raw.estimateBasis == null
         ? '调用方提供估时'
         : String(raw.estimateBasis).trim().slice(0, 500)
+    const baseEstimateMin = ruleBaselineMinutes({ estimateSource, estimateMin, baseEstimateMin: raw.baseEstimateMin })
     tasks.push({
       id,
       assignmentId: assignment.id,
@@ -322,10 +323,13 @@ export function normalizeScheduleInput(input = {}) {
       dueAtMs: assignment.dueAtMs,
       estimateMin,
       remainingMin,
+      // 保留服务端确认过的总需求，后续工作量和重排不能因重新规范化而丢失。
+      initialMin: limit,
       demandVersion,
       risk,
       estimateSource,
       estimateBasis,
+      baseEstimateMin,
     })
     taskIds.add(id)
   })

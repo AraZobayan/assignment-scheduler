@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { isUuid } from '../identity.js'
 import { getTimetable } from './timetable.js'
 import { ScheduleError } from './scheduler.js'
+import {
+  getTaskProgressVersion,
+  lockTaskProgressVersion as lockTaskVersionRow,
+} from '../progress/state.js'
 
 export const SCHEDULE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS timetables (
@@ -39,6 +43,7 @@ export function rowToRecord(row) {
     week: row.week,
     status: row.status,
     version: row.version,
+    progressVersion: row.progress_version ?? 0,
     input: row.input,
     current: row.current,
     history: row.history,
@@ -55,6 +60,7 @@ function recordValues(record) {
     record.week,
     record.status,
     record.version,
+    Number.isInteger(record.progressVersion) ? record.progressVersion : 0,
     JSON.stringify(record.input),
     JSON.stringify(record.current),
     JSON.stringify(record.history),
@@ -95,15 +101,23 @@ export class PgScheduleRepository {
     return rows
   }
 
+  async taskProgressVersion(owner, assignmentId, taskId, tx = this.database) {
+    return getTaskProgressVersion(this.database, owner, assignmentId, taskId, tx)
+  }
+
+  async lockTaskProgressVersion(owner, assignmentId, taskId, tx = this.database) {
+    return lockTaskVersionRow(this.database, owner, assignmentId, taskId, tx)
+  }
+
   /**
    * 只创建，不覆盖。并发创建同一 owner/week 时由唯一约束裁决，返回 false 交给
    * 服务层转换为 SCHEDULE_EXISTS，而不是静默更新另一条排期。
    */
   async create(record) {
     const { rows } = await this.database.query(
-      `INSERT INTO schedules (id, owner_id, week, status, version, input, current, history,
+      `INSERT INTO schedules (id, owner_id, week, status, version, progress_version, input, current, history,
          created_at, updated_at, accepted_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        ON CONFLICT DO NOTHING
        RETURNING id`,
       recordValues(record),
@@ -143,23 +157,63 @@ export class PgScheduleRepository {
   }
 
   /**
+   * 按学习反馈后的剩余工时重排已生效排期。进度版本也必须匹配，避免反馈提交后
+   * 仍用旧预览覆盖掉新的学习结果。
+   */
+  async recover(record, { expectedVersion, expectedProgressVersion } = {}) {
+    if (!Number.isInteger(expectedVersion) || !Number.isInteger(expectedProgressVersion)) {
+      throw new TypeError('recover 必须提供 expectedVersion 和 expectedProgressVersion')
+    }
+    const { rows } = await this.database.query(
+      `UPDATE schedules
+       SET version = $2, input = $3, current = $4, history = $5, updated_at = $6
+       WHERE id = $1 AND owner_id = $7 AND status = 'ACTIVE'
+         AND version = $8 AND progress_version = $9
+       RETURNING *`,
+      [
+        record.id,
+        record.version,
+        JSON.stringify(record.input),
+        JSON.stringify(record.current),
+        JSON.stringify(record.history),
+        record.updatedAt,
+        record.owner,
+        expectedVersion,
+        expectedProgressVersion,
+      ],
+    )
+    return rowToRecord(rows[0])
+  }
+
+  /**
    * 接受草稿与写 Outbox 在同一事务提交。PGlite 必须使用它的 transaction() 互斥
    * 接口；PostgreSQL 则使用单独连接上的 BEGIN/COMMIT。条件 UPDATE 是并发裁决点：
    * 同版本只有一个请求能把 DRAFT 改为 ACTIVE。
    */
-  async acceptWithOutbox(record, eventPayload, { validate, supplement = false } = {}) {
+  async acceptWithOutbox(record, eventPayload, { validate, supplement = false, expectedProgressVersion } = {}) {
     return this.database.transaction(async tx => {
+      // 先锁排期行，再执行 validate 中的周工作量/任务反馈版本检查。学习反馈
+      // 同样先锁该排期再累加任务版本，固定加锁顺序可避免确认旧预览与并发反馈
+      // 互相遗漏，也防止旧重排覆盖新学习结果。
+      const locked = await tx.query(
+        'SELECT id FROM schedules WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+        [record.id, record.owner],
+      )
+      if (locked.rows.length === 0) return { applied: false }
       const profile = await getTimetable(tx, record.owner, true)
       if (profile.version !== (record.input.timetableVersion ?? 0)) {
         throw new ScheduleError('STALE_TIMETABLE', '课表已变更，请先重新排期再接受。', 409)
       }
       await validate?.(tx)
+      const progressGuard = Number.isInteger(expectedProgressVersion)
       const updated = supplement ? await tx.query(
         `UPDATE schedules SET version=$3, input=$4, current=$5, history=$6,
            updated_at=$7, accepted_at=$7
-         WHERE id=$1 AND owner_id=$2 AND status='ACTIVE' AND version=$8 RETURNING *`,
+         WHERE id=$1 AND owner_id=$2 AND status='ACTIVE' AND version=$8
+           AND ($9::integer IS NULL OR progress_version=$9) RETURNING *`,
         [record.id, record.owner, record.version, JSON.stringify(record.input),
-          JSON.stringify(record.current), JSON.stringify(record.history), record.acceptedAt, record.version - 1],
+          JSON.stringify(record.current), JSON.stringify(record.history), record.acceptedAt, record.version - 1,
+          progressGuard ? expectedProgressVersion : null],
       ) : await tx.query(
         `UPDATE schedules
          SET status = $2, updated_at = $3, accepted_at = $4

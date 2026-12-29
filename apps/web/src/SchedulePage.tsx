@@ -22,6 +22,9 @@ import {
 } from 'lucide-react'
 import { api, type ApiError } from './api'
 import { RecoveryDialog } from './RecoveryDialog'
+import { ProgressDialog } from './ProgressDialog'
+import { scheduleApi, type ProgressItem, type ProgressSummary } from './scheduleApi'
+import { formatMinutes, formatBeijingDateTime, statusText } from './scheduleFormat'
 import { CompareButton, Comparison, DecisionPanel, SupplementDetails, changeLabels, coverage } from './PlanInsights'
 import {
   type Assignment,
@@ -60,8 +63,10 @@ type Props = {
   profile: Profile
   go: Go
   refresh: () => Promise<void>
+  now?: number
 }
-export default function SchedulePage({ week, setWeek, profile, go, refresh }: Props) {
+export default function SchedulePage({ week, setWeek, profile, go, refresh, now }: Props) {
+  const nowMs = now ?? Date.now()
   const [context, setContext] = useState<WeekData>()
   const plan = context?.schedule
   const [preview, setPreview] = useState<Preview>()
@@ -70,6 +75,10 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const [error, setError] = useState('')
   const [popup, setPopup] = useState<'accept' | 'done' | 'compare' | 'supplement' | 'recover' | 'deadlines' | Assignment | Block>()
   const [recovery, setRecovery] = useState<{ taskId?: string; remainingMinutes?: number }>({})
+  const [progress, setProgress] = useState<ProgressSummary>()
+  const [progressError, setProgressError] = useState('')
+  const [progressFor, setProgressFor] = useState<Block>()
+  const [notice, setNotice] = useState('')
   const [move, setMove] = useState('')
   const [version, setVersion] = useState(0)
   const [showStudy, setStudy] = useState(false)
@@ -87,7 +96,7 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const changes = new Map(plan?.comparison?.changes.map(c => [c.after?.id, c.kind]))
   const items = plan?.items ?? []
   const days = weekNames.map((_, i) => addDay(week, i))
-  const today = day(new Date().toISOString())
+  const today = day(new Date(nowMs).toISOString())
   const allTimes = [
     ...profile.classes,
     ...(showStudy ? profile.study : []),
@@ -106,6 +115,11 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
     setError('')
     setPicked('')
   }
+  const progressReady = !!progress && progress.scheduleId === plan?.id && progress.scheduleVersion === plan?.version
+  const completedTaskIds = progressReady
+    ? progress.tasks.filter(t => t.completed).map(t => t.taskId)
+    : []
+  const incompleteEstimates = (plan?.estimates ?? []).filter(e => !completedTaskIds.includes(e.taskId))
   const changeWeek = (w: string) => {
     setContext(undefined)
     setBusy(true)
@@ -130,10 +144,29 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
       live = false
     }
   }, [week, version])
+  useEffect(() => {
+    let live = true
+    setProgressError('')
+    if (!plan || plan.status !== 'ACTIVE') {
+      setProgress(undefined)
+      return
+    }
+    scheduleApi.progress(plan.id)
+      .then(next => {
+        if (live) setProgress(next)
+      })
+      .catch(e => {
+        if (live) setProgressError(message(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [plan?.id, plan?.status, plan?.version, version])
   function showPlan(schedule: Plan) {
     setContext(previous => previous && { ...previous, schedule, currentGaps: undefined })
   }
   function openRecovery(taskId?: string, remainingMinutes?: number) {
+    setNotice('')
     setRecovery({ taskId, remainingMinutes })
     setPopup('recover')
     setError('')
@@ -211,6 +244,8 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   }
   const select = (item: Block) => {
     setMove(local(item.start))
+    setNotice('')
+    setError('')
     setPopup(item)
   }
   return (
@@ -235,10 +270,12 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
                 <Bell />
                 查看提醒
               </button>
-              <button className="primary" disabled={busy || !plan.estimates.length} onClick={() => openRecovery()}>
-                <RotateCw />
-                未完成重排
-              </button>
+              {incompleteEstimates.length > 0 && (
+                <button className="primary" disabled={busy || !progressReady} onClick={() => openRecovery()}>
+                  <RotateCw />
+                  未完成重排
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -265,6 +302,13 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
         </div>
       </div>
       {!popup && err}
+      {!popup && notice && <p className="notice success-note" role="status">{notice}</p>}
+      {progressError && (
+        <p className="error" role="alert">
+          学习进度读取失败：{progressError}{' '}
+          <button onClick={() => setVersion(v => v + 1)}>重试</button>
+        </p>
+      )}
       {(changed || stale) && (
         <p className="banner">
           <CircleAlert />
@@ -473,6 +517,32 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
             </div>
             {plan?.comparison && <CompareButton plan={plan} open={() => setPopup('compare')} />}
           </section>
+          {active && plan && (
+            <section className="stack progress-stack">
+              <h2>学习进度</h2>
+              <p className="muted">累计实际按所有已生效排期相加；剩余工时取最近一次反馈。</p>
+              {!progressReady && !progressError && <p className="muted">正在读取学习进度…</p>}
+              {progressReady && progress.tasks.map(t => (
+                <div className="progress-task-row" key={t.assignmentId + '\0' + t.taskId}>
+                  <div>
+                    <b>{t.title.split(' · ')[0]}</b>
+                    <small>
+                      {statusText[t.hasFeedback ? t.status : 'unrecorded']} · 累计实际 {formatMinutes(t.actualMinutes)} ·
+                      剩余 {formatMinutes(t.remainingMinutes)}
+                      {t.recordedAt && ' · 记录于 ' + formatBeijingDateTime(t.recordedAt)}
+                    </small>
+                  </div>
+                  {t.hasFeedback && !t.completed && (
+                    <button className="outline" disabled={busy} onClick={() => openRecovery(t.taskId, t.remainingMinutes)}>
+                      预览重排
+                    </button>
+                  )}
+                  {t.completed && <span className="pill done-pill">已完成</span>}
+                </div>
+              ))}
+              {progressReady && !progress.tasks.length && <p className="muted">本周暂无任务进度。</p>}
+            </section>
+          )}
           {!!missing && (
             <section className="warning">
               <h2>
@@ -548,8 +618,34 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
           )}
         </aside>
       </div>
-      {popup === 'recover' && plan && (
-        <RecoveryDialog plan={plan} assignments={confirmed} initial={recovery} close={close}
+      {progressFor && active && plan && progressReady && (() => {
+        const item = progress.items.find(row => row.id === progressFor.id)
+        if (!item) return null
+        const task = progress.tasks.find(row => row.taskId === item.taskId)
+        return (
+          <ProgressDialog
+            scheduleId={plan.id}
+            item={item as ProgressItem}
+            task={task}
+            progress={progress}
+            onClose={() => setProgressFor(undefined)}
+            onSaved={updated => {
+              setProgress(updated)
+              setNotice('学习进度已保存，后面的时间块也会使用最新累计结果。')
+              setProgressFor(undefined)
+            }}
+            onRefresh={async () => {
+              setVersion(v => v + 1)
+              setProgress(await scheduleApi.progress(plan.id))
+            }}
+          />
+        )
+      })()}
+      {popup === 'recover' && plan && progressReady && (
+        <RecoveryDialog plan={plan} assignments={confirmed} initial={recovery}
+          progressVersion={progress.progressVersion}
+          completedTaskIds={completedTaskIds}
+          close={close}
           reload={() => { close(); setVersion(v => v + 1) }}
           accepted={next => {
             showPlan(next)
@@ -620,11 +716,48 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
               {popup.course} · {when(popup.start)}–{time(popup.end)} · {duration(popup.minutes)}
             </p>
             {plan && <DecisionPanel plan={plan} block={popup} />}
-            {active && <div className="actions">
-              <button className="primary" disabled={busy} onClick={() => openRecovery(popup.taskId)}>
-                <RotateCw />还没完成，重新安排
-              </button>
-            </div>}
+            {active && (
+              <div className="block-progress">
+                {!progressReady && !progressError && <p className="muted">正在读取学习进度…</p>}
+                {progressReady && (() => {
+                  const progressItem = progress.items.find(item => item.id === popup.id)
+                  const taskDone = completedTaskIds.includes(popup.taskId)
+                  const started = Date.parse(popup.start) <= nowMs
+                  return (
+                    <>
+                      <h3>学习进度</h3>
+                      {progressItem?.feedback ? (
+                        <p className="muted">
+                          本块反馈：{statusText[progressItem.feedback.status]} ·
+                          累计投入 {formatMinutes(progressItem.feedback.actualMinutes)} ·
+                          剩余 {formatMinutes(progressItem.feedback.remainingMinutes)} ·
+                          记录于 {formatBeijingDateTime(progressItem.feedback.recordedAt)}
+                          {progressItem.feedback.effective ? '' : '（该任务已有更新的时间块反馈）'}
+                        </p>
+                      ) : <p className="muted">本块：未反馈。任务剩余工时以上方最近一次反馈为准。</p>}
+                      {notice && <p className="notice success-note" role="status">{notice}</p>}
+                      {!started && <p className="muted">时间块尚未开始，暂时不能记录学习结果。</p>}
+                      {progressItem && started && (
+                        <div className="actions">
+                          <button className="primary" disabled={busy} onClick={() => setProgressFor(popup)}>
+                            <Clock3 />{progressItem.feedback ? '修改进度' : '记录进度'}
+                          </button>
+                        </div>
+                      )}
+                      {taskDone ? (
+                        <p className="notice">这个任务已标记完成，不再提供重排入口；如需纠正，请仍通过本块修改进度。</p>
+                      ) : (
+                        <div className="actions">
+                          <button className="primary" disabled={busy} onClick={() => openRecovery(popup.taskId)}>
+                            <RotateCw />还没完成，重新安排
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
+              </div>
+            )}
             {profile.classes
               .filter((c) => days[c.day] === day(popup.start) && c.end === time(popup.start))
               .map((c) => (

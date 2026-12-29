@@ -1,19 +1,68 @@
 import { normalizeScheduleInput, parseInstant, weekBounds } from './scheduler.js'
 
+function completionKey(assignmentId, taskId) {
+  return `${assignmentId}\u0000${taskId}`
+}
+
+/**
+ * 所有排期入口共用的完成过滤。任务的最新学习结果只要是“已完成”，就不再
+ * 占用任何未来工时；即使它是手工估时任务（手工估时只是不能进入历史样本，
+ * 但同样不应该继续排期）。
+ */
+export function filterCompletedTasks({ assignments, tasks, completedTasks = [] }) {
+  const completed = new Set((completedTasks ?? [])
+    .map(task => task && completionKey(task.assignmentId, task.taskId)))
+  const counts = new Map()
+  for (const task of tasks ?? []) {
+    if (!task?.assignmentId || !task.id) continue
+    const item = counts.get(task.assignmentId) ?? { total: 0, pending: 0 }
+    item.total += 1
+    if (!completed.has(completionKey(task.assignmentId, task.id))) item.pending += 1
+    counts.set(task.assignmentId, item)
+  }
+  const eligible = (assignments ?? []).filter(assignment => {
+    const item = counts.get(assignment.id)
+    // 没提供任务的作业交给规划器按规则自动拆解；已全部完成的任务必须
+    // 连同作业一起移除，否则 normalizeScheduleInput 会重新生成任务。
+    return !item || item.total === 0 || item.pending > 0
+  })
+  const eligibleIds = new Set(eligible.map(assignment => assignment.id))
+  return {
+    assignments: eligible,
+    tasks: (tasks ?? []).filter(task =>
+      task?.assignmentId && eligibleIds.has(task.assignmentId) &&
+      !completed.has(completionKey(task.assignmentId, task.id))),
+    completedKeys: completed,
+  }
+}
+
 /**
  * 每周共用同一份任务估时。只预占其他 ACTIVE 周的分钟数，不推断学生已完成。
  * initialMin 始终是扣除其他周之前的需求，重复重排时不能反复减。
+ * 已完成任务统一在这里剔除，保证生成、周查询、重排、接受、补排走同一规则。
  */
-export function weeklyWorkload({ week, now, assignments, tasks, otherPlans }) {
+export function weeklyWorkload({ week, now, assignments, tasks, otherPlans, completedTasks = [] }) {
   const bounds = weekBounds(week)
   const start = Math.max(bounds.startMs, now)
-  const eligible = assignments.filter(a => start < bounds.endMs && parseInstant(a.dueAt).getTime() > start)
+  const dueEligible = assignments.filter(a => start < bounds.endMs && parseInstant(a.dueAt).getTime() > start)
+  const knownTasks = [
+    ...(tasks ?? []),
+    ...otherPlans.flatMap(plan => plan.tasks ?? []),
+  ]
+  const filtered = filterCompletedTasks({
+    assignments: dueEligible,
+    tasks: knownTasks,
+    completedTasks,
+  })
+  const eligible = filtered.assignments
   const ids = new Set(eligible.map(a => a.id))
+  const completedKeys = filtered.completedKeys
   const previous = new Map()
   const booked = new Map()
   for (const plan of otherPlans) {
     for (const task of plan.tasks) {
       if (!ids.has(task.assignmentId)) continue
+      if (completedKeys.has(completionKey(task.assignmentId, task.id))) continue
       if (!previous.has(task.assignmentId)) previous.set(task.assignmentId, new Map())
       const group = previous.get(task.assignmentId)
       if (!group.has(task.id) || (group.get(task.id).demandVersion ?? 0) < (task.demandVersion ?? 0)) {
@@ -27,14 +76,14 @@ export function weeklyWorkload({ week, now, assignments, tasks, otherPlans }) {
     }
   }
   // 已生效的拆解优先，避免换一组任务编号后重复分配同一份作业。
-  for (const task of tasks ?? []) {
+  for (const task of filtered.tasks) {
     const group = previous.get(task?.assignmentId)
     if (group?.has(task.id) && (task.demandVersion ?? 0) > (group.get(task.id).demandVersion ?? 0)) {
       group.set(task.id, task)
     }
   }
   const known = new Set(assignments.map(a => a.id))
-  const base = tasks?.filter(t => !known.has(t?.assignmentId) ||
+  const base = filtered.tasks.filter(t => !known.has(t?.assignmentId) ||
     (ids.has(t.assignmentId) && !previous.has(t.assignmentId))) ?? []
   const provided = [...base, ...Array.from(previous.values()).flatMap(group => [...group.values()])]
   const normalized = normalizeScheduleInput({

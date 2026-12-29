@@ -8,6 +8,14 @@ const MAX_TOTAL_MINUTES = 480
 const MIN_TASK_MINUTES = 15
 const MAX_SUBTASKS = 4
 
+// 仅用于服务端生成或已保存的任务。旧规则任务可以用原估时补基准，
+// 个性化任务必须有独立的规则基准，不能把调整后的用时再当作基准。
+export function ruleBaselineMinutes(task) {
+  if (task?.estimateSource !== 'rules' && task?.estimateSource !== 'personalized') return null
+  const base = task.baseEstimateMin ?? (task.estimateSource === 'rules' ? task.estimateMin : null)
+  return Number.isInteger(base) && base > 0 && base <= MAX_TOTAL_MINUTES ? base : null
+}
+
 const COMPONENT_RULES = [
   {
     key: 'code',
