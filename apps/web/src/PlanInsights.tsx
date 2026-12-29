@@ -1,5 +1,36 @@
 import { ArrowRight, ChevronRight, GitCompareArrows } from 'lucide-react'
-import { type Block, type ChangeKind, type Plan, type Preview, local, when } from './shared'
+import {
+  type Block, type ChangeKind, type Estimate, type EstimateAdvice, type Plan, type Preview,
+  local, when,
+} from './shared'
+
+export function estimateSourceLabel(estimate: { estimateSource?: string; source?: string; fallbackReason?: string | null }): string {
+  const source = estimate.estimateSource ?? estimate.source
+  if (source === 'personalized') return '历史个性化'
+  if (source === 'provided') return '手工估时'
+  if (source === 'rules') {
+    if (estimate.fallbackReason === 'insufficient_samples') return '规则回退 · 样本不足'
+    if (estimate.fallbackReason === 'history_unavailable') return '规则回退 · 历史不可用'
+    if (estimate.fallbackReason === 'disabled') return '规则估时 · 未启用历史'
+    return '规则估时'
+  }
+  return source || '未知来源'
+}
+
+export function estimateBasisText(estimate: Estimate | EstimateAdvice): string {
+  return estimate.estimateBasis ?? ('basis' in estimate ? estimate.basis : '') ?? ''
+}
+
+export function EstimateNote({ estimate }: { estimate: Estimate | EstimateAdvice }) {
+  return (
+    <div className="estimateNote">
+      <span className={'estimateTag ' + (estimate.estimateSource ?? 'rules')}>
+        {estimateSourceLabel(estimate)}
+      </span>
+      <span>{estimateBasisText(estimate) || '暂无估时依据'}</span>
+    </div>
+  )
+}
 
 const time = (value: string) => local(value).slice(11)
 const hours = (b: { start: string; end: string }) => time(b.start) + '–' + time(b.end)
@@ -14,9 +45,16 @@ export function DecisionPanel({ block, plan }: { block: Block; plan: Plan }) {
   if (!d) return <p className="reason">{block.reason}</p>
   const { original, window, capacityMinutes, usedMinutes } = d
   const withinLimit = block.minutes >= d.minChunk && block.minutes <= d.maxChunk
+  const estimate = plan.estimates.find(item => item.taskId === block.taskId)
   return (
     <div className="decision">
       <strong>排期依据 · {block.adjusted ? '手动调整' : block.locked ? '保留锁定时段' : '截止时间优先'}</strong>
+      {estimate && (
+        <div className="decisionEstimate">
+          <b>估时依据</b>
+          <EstimateNote estimate={estimate} />
+        </div>
+      )}
       <dl>
         <dt>任务需求</dt>
         <dd>本周 {d.taskMinutes} 分钟，{d.earlierDeadlines ? '另有 ' + d.earlierDeadlines + ' 份作业更早截止' : '本版中最早截止'}</dd>

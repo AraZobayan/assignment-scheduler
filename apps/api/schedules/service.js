@@ -4,6 +4,11 @@ import { expandWeek } from './timetable.js'
 import { recoveryDemand, sameWorkload, weeklyWorkload } from './workload.js'
 import { explainItems, compareVersions } from './analysis.js'
 import {
+  PERSONALIZED_ESTIMATE_CONFIG,
+  personalizeEstimate,
+  fallbackToRules,
+} from './estimates.js'
+import {
   ScheduleError,
   dayKey,
   generatePlan,
@@ -104,16 +109,29 @@ export class MemoryScheduleRepository {
 }
 
 function taskEstimates(input) {
-  return input.tasks.map(task => ({
-    taskId: task.id,
-    assignmentId: task.assignmentId,
-    title: task.title,
-    estimateMin: task.estimateMin,
-    remainingMin: task.remainingMin,
-    risk: task.risk,
-    source: task.estimateSource ?? 'provided',
-    basis: task.estimateBasis ?? '',
-  }))
+  const courses = new Map((input.assignments ?? []).map(assignment => [assignment.id, assignment.course]))
+  return input.tasks.map(task => {
+    const estimateSource = task.estimateSource ?? 'provided'
+    const estimateBasis = task.estimateBasis ?? ''
+    return {
+      taskId: task.id,
+      assignmentId: task.assignmentId,
+      title: task.title,
+      course: task.course ?? courses.get(task.assignmentId) ?? '',
+      estimateMin: task.estimateMin,
+      baseEstimateMin: task.baseEstimateMin ?? task.estimateMin,
+      remainingMin: task.remainingMin,
+      sampleCount: task.sampleCount ?? 0,
+      factor: task.factor ?? 1,
+      risk: task.risk,
+      // source/basis 保留旧字段；同时返回完整名称，前端和 API 调用方可直接使用。
+      source: estimateSource,
+      basis: estimateBasis,
+      estimateSource,
+      estimateBasis,
+      fallbackReason: task.fallbackReason ?? null,
+    }
+  })
 }
 
 function toView(record, snapshot) {
@@ -138,6 +156,7 @@ function toView(record, snapshot) {
     blocked: input.blocked,
     availability: input.availability,
     preferences: input.preferences,
+    usePersonalized: input.usePersonalized === true,
     decisions: explainItems(input, snapshot),
     comparison: previous ? compareVersions(previous, snapshot) : null,
   })
@@ -196,12 +215,16 @@ function storedInput(normalized, workloadTasks = []) {
       assignmentId: task.assignmentId,
       title: task.title,
       estimateMin: task.estimateMin,
+      baseEstimateMin: task.baseEstimateMin ?? task.estimateMin,
       remainingMin: task.remainingMin,
+      sampleCount: task.sampleCount ?? 0,
+      factor: task.factor ?? 1,
       initialMin: initial.get(task.id) ?? task.remainingMin,
       demandVersion: task.demandVersion,
       risk: task.risk,
       estimateSource: task.estimateSource,
       estimateBasis: task.estimateBasis,
+      fallbackReason: task.fallbackReason ?? null,
     })),
     availability: normalized.availability.map(slot => ({
       id: slot.id,
@@ -219,6 +242,7 @@ function storedInput(normalized, workloadTasks = []) {
       source: blocked.source,
     })),
     preferences: normalized.preferences,
+    usePersonalized: normalized.usePersonalized === true,
   }
 }
 
@@ -249,6 +273,9 @@ export class ScheduleService {
     timetable,
     now = () => new Date(),
     idFactory = () => randomUUID(),
+    listCompletedTasks,
+    readHistory,
+    historyDatabase,
   } = {}) {
     this.repository = repository ?? new MemoryScheduleRepository()
     this.listAssignments = listAssignments
@@ -260,6 +287,103 @@ export class ScheduleService {
     this.timetable = timetable
     this.now = now
     this.idFactory = idFactory
+    // A 的 listCompletedTasks(db, owner) 可以原样注入；单元测试也可注入只收 owner 的替身。
+    this.listCompletedTasks = readHistory ?? listCompletedTasks
+    this.historyDatabase = historyDatabase
+  }
+
+  /**
+   * 批量读取当前 owner 的已完成任务。历史查询失败或 A 的进度模块尚未合入时，
+   * 只降级为规则估时，不让整次排期失败，也不向正式数据库写演示记录。
+   */
+  async loadHistory(owner) {
+    if (typeof this.listCompletedTasks !== 'function') {
+      return { rows: [], unavailable: true, configured: false }
+    }
+    try {
+      const db = this.historyDatabase ?? this.repository?.database ?? this.repository?.db
+      const rows = this.listCompletedTasks.length >= 2
+        ? await this.listCompletedTasks(db, owner)
+        : await this.listCompletedTasks(owner)
+      if (!Array.isArray(rows)) throw new TypeError('listCompletedTasks 必须返回数组')
+      return { rows, unavailable: false, configured: true }
+    } catch (error) {
+      return { rows: [], unavailable: true, configured: true, error }
+    }
+  }
+
+  /**
+   * 只对本次新生成的任务给出建议；已有快照、手工任务、跨周拆解不会调用到这里。
+   * 未启用时保留规则估时，并把原因写进快照，方便界面显示实际来源。
+   */
+  generatedTaskEstimator(owner, usePersonalized, historyResult) {
+    return (task, assignment) => {
+      if (!usePersonalized) return { fallbackReason: 'disabled' }
+      const baseEstimateMin =
+        Number.isInteger(task.baseEstimateMin) && task.baseEstimateMin > 0
+          ? task.baseEstimateMin
+          : task.estimateMin
+      return this.recommendEstimate(
+        baseEstimateMin,
+        assignment?.course ?? task.course ?? '',
+        historyResult,
+        owner,
+        task,
+      )
+    }
+  }
+
+  recommendEstimate(baseEstimateMin, course, historyResult, owner, task) {
+    if (!historyResult || historyResult.unavailable) {
+      return fallbackToRules(baseEstimateMin, course, 'history_unavailable')
+    }
+    return personalizeEstimate(baseEstimateMin, course, historyResult.rows, {
+      ownerId: owner,
+      currentTaskId: task.id ?? task.taskId,
+      currentAssignmentId: task.assignmentId,
+    })
+  }
+
+  /** 判断草稿快照中的估时是否已经落后于最新历史建议（只比较新生成、非跨周沿用的任务）。 */
+  latestDraftEstimates(owner, record, historyResult, otherPlans) {
+    const inheritedIds = new Set(
+      otherPlans.flatMap(plan => (plan.tasks ?? []).map(task => task.id)),
+    )
+    const courses = new Map((record.input.assignments ?? []).map(assignment => [assignment.id, assignment.course]))
+    const estimates = []
+    let changed = false
+    for (const task of record.input.tasks ?? []) {
+      const fromOtherWeek = inheritedIds.has(task.id)
+      const autoEstimated = task.estimateSource === 'rules' || task.estimateSource === 'personalized'
+      if (fromOtherWeek || !autoEstimated) continue
+      const baseEstimateMin =
+        Number.isInteger(task.baseEstimateMin) && task.baseEstimateMin > 0
+          ? task.baseEstimateMin
+          : task.estimateMin
+      const latest = this.recommendEstimate(
+        baseEstimateMin,
+        courses.get(task.assignmentId) ?? task.course ?? '',
+        historyResult,
+        owner,
+        task,
+      )
+      const differs =
+        task.estimateMin !== latest.estimateMin ||
+        (task.estimateSource ?? 'provided') !== latest.estimateSource ||
+        (task.sampleCount ?? 0) !== latest.sampleCount ||
+        Math.abs((task.factor ?? 1) - latest.factor) > 1e-9 ||
+        (task.fallbackReason ?? null) !== latest.fallbackReason
+      if (record.input.usePersonalized === true && differs) changed = true
+      const { minimumSampleCount: _minimumSampleCount, ...advice } = latest
+      estimates.push({
+        taskId: task.id,
+        assignmentId: task.assignmentId,
+        title: task.title,
+        course: courses.get(task.assignmentId) ?? task.course ?? '',
+        ...advice,
+      })
+    }
+    return { estimates, changed: record.input.usePersonalized === true && changed }
   }
 
   clockNowMs(value) {
@@ -267,18 +391,31 @@ export class ScheduleService {
     return parseInstant(raw ?? new Date(), 'now').getTime()
   }
 
-  async workload(owner, week, now, assignments, tasks, tx) {
+  async workload(owner, week, now, assignments, tasks, tx, estimation = {}) {
     if (tasks != null && !Array.isArray(tasks)) {
       throw new ScheduleError('VALIDATION_ERROR', 'tasks 必须是数组')
     }
     const otherPlans = await this.repository.otherActive?.(owner, week, tx) ?? []
-    return weeklyWorkload({ week, now, assignments, tasks, otherPlans })
+    return weeklyWorkload({
+      week, now, assignments, tasks, otherPlans,
+      estimateGeneratedTasks: estimation.estimateGeneratedTasks,
+    })
   }
 
   async weekView(owner, week, assignments) {
     const record = await this.repository.findByOwnerWeek(owner, week)
     const now = this.clockNowMs()
-    const workload = await this.workload(owner, week, now, assignments, record?.input.tasks)
+    // 生效/草稿计划若启用了历史估时，待补排新作业的实时需求也必须按同一流程计算，
+    // 这样横幅分钟数、预览缺口和最终接受后的结果才能一致；已有任务仍是原快照。
+    let estimateGeneratedTasks
+    if (record?.input.usePersonalized === true) {
+      const historyResult = await this.loadHistory(owner)
+      estimateGeneratedTasks = this.generatedTaskEstimator(owner, true, historyResult)
+    }
+    const workload = await this.workload(
+      owner, week, now, assignments, record?.input.tasks, undefined,
+      estimateGeneratedTasks ? { estimateGeneratedTasks } : {},
+    )
     // 其他周可能已经接手缺口。实时概览更新，已生效版本仍保留当时的完整决策记录。
     let currentGaps
     if (record?.status === 'ACTIVE') {
@@ -298,6 +435,88 @@ export class ScheduleService {
       expiredBlocks: record?.status === 'DRAFT' && record.current.items.some(item => Date.parse(item.end) <= now),
       stale: record?.status === 'DRAFT' && !sameWorkload(record.input.tasks, workload),
     }
+  }
+
+  /**
+   * GET /api/estimates 的服务端实现。只返回已确认且本次能新排的规则任务建议：
+   * 没有排期时按 weeklyWorkload 的可排范围生成；已有草稿时返回该草稿中
+   * 新生成任务的“最新”建议用于接受前比较；已生效时只预览待补排的新作业。
+   */
+  async estimates(owner, weekInput, trusted = {}) {
+    const nowMs = this.clockNowMs(trusted?.now)
+    const week = normalizeWeek(weekInput, nowMs)
+    let assignments = trusted?.assignments
+    if (!Array.isArray(assignments)) {
+      if (typeof this.listAssignments !== 'function') {
+        throw new ScheduleError('ASSIGNMENTS_UNAVAILABLE', '无法读取已确认作业', 422)
+      }
+      assignments = await this.listAssignments(owner)
+    }
+    const confirmed = (Array.isArray(assignments) ? assignments : assignments?.assignments ?? []).filter(
+      assignment => assignment && typeof assignment === 'object' && assignment.status === 'confirmed',
+    )
+    const record = await this.repository.findByOwnerWeek(owner, week)
+    const historyResult = await this.loadHistory(owner)
+    const result = {
+      week,
+      minimumSampleCount: PERSONALIZED_ESTIMATE_CONFIG.minimumSamples,
+      historyUnavailable: historyResult.unavailable,
+      usePersonalized: record ? record.input.usePersonalized === true : null,
+      changed: false,
+      estimates: [],
+    }
+    if (!confirmed.length) return result
+    const otherPlans = await this.repository.otherActive?.(owner, week) ?? []
+
+    if (record?.status === 'DRAFT') {
+      const latest = this.latestDraftEstimates(owner, record, historyResult, otherPlans)
+      result.estimates = latest.estimates
+      result.changed = latest.changed
+      return result
+    }
+
+    let candidates = confirmed
+    if (record?.status === 'ACTIVE') {
+      const covered = new Set((record.input.assignments ?? []).map(assignment => assignment.id))
+      candidates = confirmed.filter(assignment => !covered.has(assignment.id))
+    }
+    if (!candidates.length) return result
+
+    const generatedIds = new Set()
+    const estimateGeneratedTasks = (task, assignment) => {
+      generatedIds.add(task.id)
+      const baseEstimateMin =
+        Number.isInteger(task.baseEstimateMin) && task.baseEstimateMin > 0
+          ? task.baseEstimateMin
+          : task.estimateMin
+      return this.recommendEstimate(
+        baseEstimateMin,
+        assignment?.course ?? task.course ?? '',
+        historyResult,
+        owner,
+        task,
+      )
+    }
+    const workload = weeklyWorkload({
+      week, now: nowMs, assignments: candidates, tasks: undefined, otherPlans,
+      estimateGeneratedTasks,
+    })
+    result.estimates = workload.tasks
+      .filter(task => generatedIds.has(task.id))
+      .map(task => ({
+        taskId: task.id,
+        assignmentId: task.assignmentId,
+        title: task.title,
+        course: task.course,
+        baseEstimateMin: task.baseEstimateMin,
+        estimateMin: task.estimateMin,
+        sampleCount: task.sampleCount,
+        factor: task.factor,
+        estimateSource: task.estimateSource,
+        estimateBasis: task.estimateBasis,
+        fallbackReason: task.fallbackReason ?? null,
+      }))
+    return result
   }
 
   /**
@@ -330,10 +549,37 @@ export class ScheduleService {
 
     const profile = await this.timetable?.(owner)
     const week = normalizeWeek(input.week, nowMs)
-    // initialMin 只从服务端留存的任务读取。
+    if (input.usePersonalized != null && typeof input.usePersonalized !== 'boolean') {
+      throw new ScheduleError('VALIDATION_ERROR', 'usePersonalized 必须是布尔值', 400, {
+        field: 'usePersonalized',
+      })
+    }
+    const usePersonalized = input.usePersonalized === true
+    // initialMin、demandVersion 与估时元数据只从服务端快照读取；客户端传入的系数、
+    // 样本数、历史统计和估时来源一律丢弃，不能影响服务端重算。
     const raw = Array.isArray(input.tasks)
-      ? input.tasks.map(t => t && ({ ...t, initialMin: undefined, demandVersion: undefined })) : input.tasks
-    const workload = await this.workload(owner, week, nowMs, assignments, raw)
+      ? input.tasks.map(task => {
+          if (!task || typeof task !== 'object') return task
+          const {
+            initialMin: _initialMin,
+            demandVersion: _demandVersion,
+            baseEstimateMin: _baseEstimateMin,
+            sampleCount: _sampleCount,
+            factor: _factor,
+            estimateSource: _estimateSource,
+            estimateBasis: _estimateBasis,
+            fallbackReason: _fallbackReason,
+            ...untouched
+          } = task
+          return untouched
+        })
+      : input.tasks
+    let historyResult
+    if (usePersonalized) historyResult = await this.loadHistory(owner)
+    const estimateGeneratedTasks = this.generatedTaskEstimator(owner, usePersonalized, historyResult)
+    const workload = await this.workload(
+      owner, week, nowMs, assignments, raw, undefined, { estimateGeneratedTasks },
+    )
     if (!workload.assignments.length) {
       throw new ScheduleError('NO_WEEK_WORK', '本周没有待排作业。请检查截止日期或其他周的生效计划。', 422)
     }
@@ -460,7 +706,20 @@ export class ScheduleService {
     const assignments = full
       ? trusted.assignments ?? await this.readConfirmed?.(owner) ?? record.input.assignments
       : record.input.assignments
-    const workload = full ? await this.workload(owner, record.week, nowMs, assignments, record.input.tasks) : null
+    // 重新排期只有“新确认、尚无拆解”的作业会生成任务并接受当前历史建议；
+    // 原有任务的 estimateMin 已在 record.input.tasks 快照里，不做第二次乘系数。
+    let estimateGeneratedTasks
+    if (full) {
+      const usePersonalized = record.input.usePersonalized === true
+      const historyResult = usePersonalized ? await this.loadHistory(owner) : undefined
+      estimateGeneratedTasks = this.generatedTaskEstimator(owner, usePersonalized, historyResult)
+    }
+    const workload = full
+      ? await this.workload(
+          owner, record.week, nowMs, assignments, record.input.tasks, undefined,
+          { estimateGeneratedTasks },
+        )
+      : null
     const normalized = normalizeScheduleInput({
       ...record.input,
       assignments: workload?.assignments ?? assignments,
@@ -662,7 +921,14 @@ export class ScheduleService {
     if (record.status !== 'ACTIVE') throw new ScheduleError('NOT_ACTIVE', '请使用草稿的重新排期功能。', 409)
     const now = this.clockNowMs()
     const covered = record.input.assignments.map(a => a.id)
-    const workload = await this.workload(owner, record.week, now, assignments.filter(a => !covered.includes(a.id)))
+    // 补排新作业与首次生成共用同一套“新任务才建议”的流程；偏好随草稿/生效计划快照保存。
+    const usePersonalized = record.input.usePersonalized === true
+    const historyResult = usePersonalized ? await this.loadHistory(owner) : undefined
+    const estimateGeneratedTasks = this.generatedTaskEstimator(owner, usePersonalized, historyResult)
+    const workload = await this.workload(
+      owner, record.week, now, assignments.filter(a => !covered.includes(a.id)), undefined, undefined,
+      { estimateGeneratedTasks },
+    )
     if (!workload.tasks.length) throw new ScheduleError('NO_NEW_WORK', '没有可补排的新作业，请刷新周计划。', 409)
     const { profile, input, planned, addition } = await this.planAddition(record, now, workload)
     const preview = {
@@ -745,6 +1011,7 @@ export class ScheduleService {
       week: record.week, now: Math.ceil(now / MINUTE_MS) * MINUTE_MS,
       assignments: workload.assignments, tasks: workload.tasks,
       preferences: record.input.preferences,
+      usePersonalized: record.input.usePersonalized === true,
       availability: record.input.useStudyTemplate ? weekly.availability : record.input.availability,
       blocked: [...extraBlocks, ...weekly.blocked],
     }

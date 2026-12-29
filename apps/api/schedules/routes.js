@@ -41,6 +41,21 @@ export async function scheduleRoutes(app, options = {}) {
       }
       repository = new PgScheduleRepository(database)
     }
+    let listCompletedTasks = options.listCompletedTasks ?? options.readHistory
+    // A 的进度/历史模块合入后可直接被服务发现；尚未合入时视为历史不可用，
+    // 仍然允许规则估时和默认关闭的个性化开关。测试通过同名 option 注入替身。
+    if (!listCompletedTasks && database) {
+      try {
+        const historyModule = await import('../progress/history.js')
+        if (typeof historyModule.listCompletedTasks === 'function') {
+          listCompletedTasks = historyModule.listCompletedTasks
+        }
+      } catch (error) {
+        if (error?.code !== 'ERR_MODULE_NOT_FOUND') {
+          app.log?.warn?.({ err: error }, '无法加载已完成任务查询模块')
+        }
+      }
+    }
     service = new ScheduleService({
       repository,
       listAssignments: options.listAssignments,
@@ -48,6 +63,8 @@ export async function scheduleRoutes(app, options = {}) {
       getAvailability: options.getAvailability,
       timetable: database ? owner => getTimetable(database, owner) : undefined,
       now: options.now,
+      listCompletedTasks,
+      historyDatabase: database,
     })
   }
 
@@ -121,6 +138,16 @@ export async function scheduleRoutes(app, options = {}) {
       const week = normalizeWeek(request.query.week, service.clockNowMs())
       const owner = ownerOf(request)
       return await service.weekView(owner, week, await resolveAssignments(request, owner))
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
+  app.get('/api/estimates', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      const assignments = await resolveAssignments(request, owner)
+      return reply.send(await service.estimates(owner, request.query?.week, { assignments }))
     } catch (error) {
       return sendError(app, reply, error)
     }

@@ -108,6 +108,8 @@ function totalMinutesFor(text, components) {
  *
  * @param {Array<{id:string, title:string, deliverable?:string, constraints?:string}>} assignments
  */
+export { personalizeEstimate, PERSONALIZED_ESTIMATE_CONFIG } from './estimates.js'
+
 export function planTasksForAssignments(assignments) {
   const tasks = []
   for (const assignment of assignments ?? []) {

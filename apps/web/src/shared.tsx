@@ -42,6 +42,36 @@ type Decision = {
 }
 export type ChangeKind = 'added' | 'removed' | 'moved' | 'locked' | 'unlocked' | 'kept'
 type Summary = { scheduledMinutes: number; unscheduledMinutes: number; itemCount: number; taskCount: number }
+export type Estimate = {
+  taskId: string
+  assignmentId: string
+  title: string
+  course?: string
+  estimateMin: number
+  baseEstimateMin: number
+  remainingMin?: number
+  sampleCount: number
+  factor: number
+  risk?: string
+  source: string
+  basis: string
+  estimateSource?: string
+  estimateBasis?: string
+  fallbackReason?: string | null
+}
+export type EstimateAdvice = Pick<
+  Estimate,
+  'taskId' | 'assignmentId' | 'title' | 'course' | 'baseEstimateMin' | 'estimateMin'
+  | 'sampleCount' | 'factor' | 'estimateSource' | 'estimateBasis' | 'fallbackReason'
+>
+export type EstimatePreview = {
+  week: string
+  minimumSampleCount: number
+  historyUnavailable: boolean
+  usePersonalized?: boolean | null
+  changed?: boolean
+  estimates: EstimateAdvice[]
+}
 export type Plan = {
   id: string
   week: string
@@ -59,15 +89,10 @@ export type Plan = {
     suggestions: { detail: string }[]
   }[]
   risks: { taskId: string; message: string }[]
-  estimates: {
-    taskId: string
-    assignmentId: string
-    title: string
-    estimateMin: number
-    basis: string
-  }[]
+  estimates: Estimate[]
   summary: Summary
   preferences: { bufferRatio: number }
+  usePersonalized: boolean
   decisions: Record<string, Decision | null>
   comparison: {
     version: number

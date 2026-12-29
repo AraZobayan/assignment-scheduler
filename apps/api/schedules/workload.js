@@ -4,7 +4,7 @@ import { normalizeScheduleInput, parseInstant, weekBounds } from './scheduler.js
  * 每周共用同一份任务估时。只预占其他 ACTIVE 周的分钟数，不推断学生已完成。
  * initialMin 始终是扣除其他周之前的需求，重复重排时不能反复减。
  */
-export function weeklyWorkload({ week, now, assignments, tasks, otherPlans }) {
+export function weeklyWorkload({ week, now, assignments, tasks, otherPlans, estimateGeneratedTasks }) {
   const bounds = weekBounds(week)
   const start = Math.max(bounds.startMs, now)
   const eligible = assignments.filter(a => start < bounds.endMs && parseInstant(a.dueAt).getTime() > start)
@@ -40,7 +40,7 @@ export function weeklyWorkload({ week, now, assignments, tasks, otherPlans }) {
   const normalized = normalizeScheduleInput({
     week, now, assignments: eligible,
     tasks: provided.map(t => ({ ...t, remainingMin: t?.initialMin ?? t?.remainingMin })),
-  })
+  }, { estimateGeneratedTasks })
   const totals = new Map()
   const adjusted = normalized.tasks.map(t => {
     const initialMin = t.remainingMin
