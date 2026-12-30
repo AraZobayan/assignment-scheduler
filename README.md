@@ -26,7 +26,7 @@
 2. 填写从现在起还需 190 分钟。周五已有 100 分钟，预览只增加周六 13:30–15:00 的 90 分钟。先取消展示版本不变，再次预览并确认。对比 V1 和 V2，原 5 个时间块保留，已排工时从 500 增至 590 分钟。
 3. 再输入 190 分钟，已有安排足够，不能重复确认。若希望展示容量不足，可以改选截止更早的「首页原型」，查看缺口后取消。
 
-已生效计划采用增量重排。手填 1–480 分钟代表该任务从现在起的全部剩余工时。系统扣除各生效周同任务的未来分钟，进行中的块只扣尚未过去的整分钟。新增块遵守所选周的自习、课程、原有时间块、缓冲和截止约束。已有时间块不会因为估时变小而缩短。没有足够空位时可只更新缺口，之后调整自习时段再预览，或在截止前的其他周排入。已接入实际耗时与剩余工时反馈；个性化估时尚未接入。
+已生效计划采用增量重排。手填 1–480 分钟代表该任务从现在起的全部剩余工时。系统扣除各生效周同任务的未来分钟，进行中的块只扣尚未过去的整分钟。新增块遵守所选周的自习、课程、原有时间块、缓冲和截止约束。已有时间块不会因为估时变小而缩短。没有足够空位时可只更新缺口，之后调整自习时段再预览，或在截止前的其他周排入。已接入实际耗时与剩余工时反馈，也接入了个性化的只读历史估时，见下文和[实现与验收记录](docs/个性化估时-实现与验收.md)。
 
 ### 课堂演示 · 学习进度与动态重排
 
@@ -114,15 +114,18 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 | 接口 | 说明 |
 | --- | --- |
+| `GET /api/estimates?week=YYYY-MM-DD` | 仅返回已确认且本次可新排的规则任务建议 `{week, minimumSampleCount, historyUnavailable, usePersonalized, changed, estimates[]}`。每条建议含 `taskId, assignmentId, title, course, baseEstimateMin, estimateMin, sampleCount, factor, medianRatio, estimateSource, estimateBasis, fallbackReason`；`medianRatio` 是原始中位比，`factor` 是夹紧到上下限后的实际系数。不返回原始学习明细。历史查询失败时返回 200 和规则回退值，`historyUnavailable: true`。 |
 | `GET /api/schedules?week=YYYY-MM-DD` | 返回周计划、已确认作业、跨周工时 `workload`、草稿失效标志和生效计划实时缺口 `currentGaps`。 |
-| `POST /api/schedules` | 传入 `week, availability, blocked, preferences, tasks`。服务器读取当前时间、已确认作业与课表，忽略请求中的 `now, assignments, fixedItems, lockedItems`。同一用户同一周重复生成返回 409 `SCHEDULE_EXISTS`。 |
+| `POST /api/schedules` | 传入 `week, availability, blocked, preferences, tasks`，可选 `usePersonalized`（默认 `false`）。服务器读取当前时间、已确认作业与课表，忽略请求中的 `now, assignments, fixedItems, lockedItems`，也不采用客户端传入的 `factor, sampleCount, baseEstimateMin, estimateSource, estimateBasis, history`。同一用户同一周重复生成返回 409 `SCHEDULE_EXISTS`。开启时只对本次自动生成的规则任务按当前 owner 的历史批量读取一次并重算；无足够样本或历史失败回退规则。 |
 | `GET /api/schedules/:id?version=N` | 读取当前或指定历史版本。`decisions` 解释时间块容量和约束，`comparison` 对比上一版。其他用户读到 404。 |
-| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?}`，每次成功产生新版本。条件更新只允许写入仍为 DRAFT 且版本等于读取版本的记录，冲突返回 409。移动时间块会自动锁定，重排保留锁定块。 |
+| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?, adoptEstimates?}`。仅允许修改版本匹配的草稿，冲突返回 409。移动时间块会自动锁定，重排保留锁定块。普通重排保留原估时。使用 `{replan:true, adoptEstimates:true}` 可反复采纳最新建议，学生已确认的反馈需求保持不变。采纳时历史读取失败返回 503 `ESTIMATE_HISTORY_UNAVAILABLE`，草稿和版本不变，恢复后可重试。 |
 | `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一有效版本并发接受时恰好一个请求成功，其余返回 409。重复接受返回 `SCHEDULE_ALREADY_ACCEPTED`，并发修改返回 `VERSION_CONFLICT`，作业或跨周工时变化返回 `STALE_ASSIGNMENTS`。 |
 | `POST /api/schedules/:id/supplement` | 传入 `{version}`，预览新增作业在空余容量中的安排和缺口，预览不写库。 |
 | `POST /api/schedules/:id/supplement/accept` | 传入 `{version, preview}`，服务端重新计算。结果变化时返回 409，确认成功生成新的 ACTIVE 版本。 |
 
 首次接受和补排确认都在数据库事务中按用户锁定课表记录，重新检查作业范围、其他周已排工时与课表版本。每个生效版本只写一条 `schedule.accepted` Outbox 事件。PATCH 使用乐观锁，旧编辑无法覆盖已生效的计划。
+
+历史个性化估时的规则集中在 `apps/api/schedules/estimates.js` 的 `PERSONALIZED_ESTIMATE_CONFIG`：首版取本人同课程最近 10 个不同已完成任务，有效样本至少 3 条；样本先剔除缺失完成时间、时间非法或晚于统计时点的记录，再按任务去重、取最近 10 条并判断是否满 3 条；`actualMinutes / baseEstimateMin` 取中位数并限制在 0.75–1.75，乘规则基准后就近取整到 5 分钟，单项限制 15–480 分钟。说明区分原始中位比和实际采用系数（例如中位比 3.00 时按上限采用 1.75）。**这些是首版可调参数，不是实测最佳值。** 预览、首次生成、草稿全周重排的新增作业、生效后补排的新作业共用 `personalizeEstimate(baseEstimateMin, course, history)` 与新任务回调；手工提供任务、跨周已有拆解、锁定块和未完成重排沿用原快照，不再次乘系数。`listCompletedTaskKeys` 用于排除所有已完成任务，`listCompletedTasks` 只给估时模块提供有效样本；手工估时任务完成后也不再排期，但不会进入历史。重排/恢复维护的 `initialMin` 与 `demandVersion` 不由估时逻辑静默覆盖，反馈确认的需求在主动采纳时也原样保留。快照保存 `baseEstimateMin, estimateMin, sampleCount, factor, medianRatio, estimateSource, estimateBasis, fallbackReason`；草稿启用了个性化时，接受前前端拉取 `GET /api/estimates` 的最新建议并展示变化，默认保留原快照（例如 140），学生也可明确选择「按最新建议重新预览」（例如 145）：`PATCH /api/schedules/:id` 传 `{version, replan: true, adoptEstimates: true}` 会从原始规则基准重算，并保留锁定块和反馈需求，普通重排仍不改快照。
 
 未完成重排调用 `POST /api/schedules/:id/recover`，提交 `{version, progressVersion, taskId, remainingMinutes}` 获取预览。预览同时返回任务级 `taskProgressVersion`，用于覆盖同一任务在其他周次的反馈变化。确认时向 `POST /api/schedules/:id/recover/accept` 提交相同参数及完整的 `preview`。服务端重算结果，并在事务内校验计划、课表、跨周需求版本、周级与任务级学习进度版本及任务完成状态；完成后生成新版本并保留历史。预览不写入，确认成功后才递增生效版本并写入提醒事件。遇到 409 时先刷新再预览。
 

@@ -1677,6 +1677,240 @@ dialog details {
 @media (max-width: 380px) {
   .accountLink span:last-child { display: none }
 }
+/* 个性化估时：生成前开关、预览表、空状态与排期依据 */
+.estimateSetup {
+  margin: 0 0 18px;
+  padding: 16px 20px;
+  background: linear-gradient(120deg, #f1f8ff, #edf9f4);
+  border-color: #cfe0e7;
+  color: #1d4b50;
+}
+.estimateTop {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.estimateSwitch {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 260px;
+  cursor: pointer;
+}
+.estimateSwitch input {
+  margin-top: 5px;
+  flex: none;
+}
+.estimateSwitch span {
+  display: grid;
+  gap: 2px;
+}
+.estimateSwitch small {
+  color: #58757c;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+}
+.estimateState {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #e5ecec;
+  color: #566d70;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.estimateState.on {
+  background: #d5efe6;
+  color: #086957;
+}
+.estimateExpand {
+  padding: 7px 12px;
+  font-size: 13px;
+  min-height: 0;
+}
+.estimateAlert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fff6df;
+  color: #855814;
+  font-size: 13px;
+}
+.estimateAlert button {
+  padding: 3px 8px;
+  color: #855814;
+  font-size: 12px;
+  text-decoration: underline;
+}
+.estimateLoading {
+  margin-top: 10px;
+}
+.estimateTableWrap {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #d6e5e7;
+  overflow-x: auto;
+}
+.estimateTable {
+  width: 100%;
+  min-width: 660px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.estimateTable th {
+  padding: 0 10px 8px 0;
+  color: #566f75;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.estimateTable td {
+  padding: 10px 10px 10px 0;
+  border-top: 1px solid #e1ebec;
+  vertical-align: top;
+}
+.estimateTable td:first-child {
+  width: 48%;
+}
+.estimateTable td b {
+  display: block;
+  font-weight: 600;
+}
+.estimateTable td small {
+  display: block;
+  margin-top: 4px;
+  color: #5b7379;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.estimateTable td:nth-child(n + 2) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.estimateTable td strong {
+  display: block;
+  color: #086657;
+  font-size: 15px;
+}
+.estimateHint {
+  margin-top: 10px;
+  line-height: 1.6;
+}
+.estimateNote {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  margin-top: 6px;
+  color: #39565d;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.estimateTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e8f0f3;
+  color: #49616c;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.estimateTag.personalized {
+  background: #d9f1e8;
+  color: #086b57;
+}
+.estimateTag.provided {
+  background: #fff0dc;
+  color: #8b5916;
+}
+.estimateTag.rules {
+  background: #e7eef7;
+  color: #365d88;
+}
+.estimateCard {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #e1eaec;
+  border-radius: 10px;
+  background: #fbfdfd;
+}
+.estimateCardHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+.estimateCardHead b {
+  font-size: 13px;
+  font-weight: 600;
+}
+.estimateCardHead strong {
+  color: #086b57;
+  white-space: nowrap;
+}
+.decisionEstimate {
+  display: grid;
+  gap: 2px;
+  margin-top: 10px;
+  color: #1a5d51;
+}
+.decisionEstimate .estimateNote {
+  margin-top: 0;
+  color: inherit;
+}
+.adviceCheck {
+  margin-top: 12px;
+}
+.adviceCheck .error,
+.adviceCheck .banner {
+  margin: 8px 0;
+}
+.estimateChanged {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #ebc77f;
+  border-radius: 10px;
+  background: #fff7e3;
+  color: #7b4e12;
+  font-size: 13px;
+}
+.estimateChanged strong {
+  display: block;
+  margin-bottom: 6px;
+}
+.estimateChanged ul {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+  padding-left: 20px;
+}
+.estimateChanged li {
+  display: list-item;
+  list-style: disc;
+}
+.estimateChanged li + li::before {
+  display: none;
+}
+.estimateChanged li small {
+  color: #8a6735;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.estimateChanged .muted {
+  margin-top: 6px;
+  color: #8a6735;
+}
+
 .progress-dialog { width: min(94%, 640px); max-height: 88vh; overflow: auto; }
 .dialog-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; font-size: 17px; }
 .dialog-title span { display: flex; align-items: center; gap: 8px; }

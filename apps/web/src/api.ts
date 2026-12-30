@@ -11,7 +11,9 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   if (res.status === 204) return undefined as T
   const data = await res.json().catch(() => null)
   if (!res.ok || !data) {
-    const error = Error((res.status < 500 || data?.code === 'MAIL_FAILED') && data?.message || '服务暂时不可用，请稍后重试。') as ApiError
+    const showMessage = res.status < 500 || data?.code === 'MAIL_FAILED' ||
+      data?.code === 'ESTIMATE_HISTORY_UNAVAILABLE'
+    const error = Error((showMessage && data?.message) || '服务暂时不可用，请稍后重试。') as ApiError
     error.status = res.status
     error.code = data?.code
     throw error

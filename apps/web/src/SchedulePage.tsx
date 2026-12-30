@@ -25,7 +25,10 @@ import { RecoveryDialog } from './RecoveryDialog'
 import { ProgressDialog } from './ProgressDialog'
 import { scheduleApi, type ProgressItem, type ProgressSummary } from './scheduleApi'
 import { formatMinutes, formatBeijingDateTime, statusText } from './scheduleFormat'
-import { CompareButton, Comparison, DecisionPanel, SupplementDetails, changeLabels, coverage } from './PlanInsights'
+import {
+  CompareButton, Comparison, DecisionPanel, EstimateNote, SupplementDetails,
+  changeLabels, coverage, estimateSourceLabel,
+} from './PlanInsights'
 import {
   type Assignment,
   type Profile,
@@ -33,6 +36,9 @@ import {
   type Plan,
   type Preview,
   type WeekData,
+  type Estimate,
+  type EstimateAdvice,
+  type EstimatePreview,
   type Go,
   local,
   addDay,
@@ -83,6 +89,15 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
   const [version, setVersion] = useState(0)
   const [showStudy, setStudy] = useState(false)
   const [picked, setPicked] = useState('')
+  const [usePersonalized, setUsePersonalized] = useState(false)
+  const [estimatePreview, setEstimatePreview] = useState<EstimatePreview>()
+  const [estimateError, setEstimateError] = useState('')
+  const [estimateLoading, setEstimateLoading] = useState(false)
+  const [estimateReload, setEstimateReload] = useState(0)
+  const [showEstimates, setShowEstimates] = useState(false)
+  const [freshAdvice, setFreshAdvice] = useState<EstimatePreview>()
+  const [adviceLoading, setAdviceLoading] = useState(false)
+  const [adviceError, setAdviceError] = useState('')
   const active = plan?.status === 'ACTIVE'
   const changed = plan && !active && profile.version !== plan.timetableVersion
   const workload = new Map(context?.workload.map(row => [row.id, row]))
@@ -125,6 +140,14 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
     setBusy(true)
     setWeek(w)
     setPicked('')
+    // 切换周次立即丢弃旧周预览；进行中的请求回来时由 effect 的 live 标记忽略。
+    setEstimatePreview(undefined)
+    setEstimateError('')
+    setEstimateLoading(false)
+    setShowEstimates(false)
+    setFreshAdvice(undefined)
+    setAdviceError('')
+    setAdviceLoading(false)
   }
   useEffect(() => {
     let live = true
@@ -144,6 +167,70 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
       live = false
     }
   }, [week, version])
+
+  // 只有“尚未生成草稿”的周才预览新任务建议。响应绑定当前周，切周后旧结果不可见。
+  useEffect(() => {
+    let live = true
+    setEstimatePreview(undefined)
+    setEstimateError('')
+    if (context === undefined || plan) {
+      setEstimateLoading(false)
+      return () => { live = false }
+    }
+    setEstimateLoading(true)
+    api<EstimatePreview>('estimates?week=' + encodeURIComponent(week))
+      .then(r => {
+        if (live && r.week === week) setEstimatePreview(r)
+      })
+      .catch(e => {
+        if (live) setEstimateError(message(e))
+      })
+      .finally(() => {
+        if (live) setEstimateLoading(false)
+      })
+    return () => { live = false }
+  }, [week, context === undefined, plan?.id, version, estimateReload])
+
+  // 接受前若草稿启用了历史估时，拉取一次最新建议；只展示最新值，不改写草稿快照。
+  useEffect(() => {
+    let live = true
+    setFreshAdvice(undefined)
+    setAdviceError('')
+    if (popup !== 'accept' || !plan?.usePersonalized) {
+      setAdviceLoading(false)
+      return () => { live = false }
+    }
+    setAdviceLoading(true)
+    api<EstimatePreview>('estimates?week=' + encodeURIComponent(week))
+      .then(r => {
+        if (live && r.week === week) setFreshAdvice(r)
+      })
+      .catch(e => {
+        if (live) setAdviceError(message(e))
+      })
+      .finally(() => {
+        if (live) setAdviceLoading(false)
+      })
+    return () => { live = false }
+  }, [popup, week, plan?.id, plan?.version, plan?.usePersonalized])
+
+  const latestAdviceChanges = (() => {
+    if (!plan?.usePersonalized || !freshAdvice || freshAdvice.changed === false) return []
+    return freshAdvice.estimates.flatMap(latest => {
+      const current = plan.estimates.find(item => item.taskId === latest.taskId)
+      if (!current) return []
+      const changed =
+        current.estimateMin !== latest.estimateMin ||
+        (current.estimateSource ?? current.source) !== latest.estimateSource ||
+        current.sampleCount !== latest.sampleCount ||
+        Math.abs(current.factor - latest.factor) > 1e-9 ||
+        Math.abs((current.medianRatio ?? current.factor) -
+          (latest.medianRatio ?? latest.factor)) > 1e-9 ||
+        (current.fallbackReason ?? null) !== (latest.fallbackReason ?? null)
+      return changed ? [{ current, latest }] : []
+    })
+  })()
+
   useEffect(() => {
     let live = true
     setProgressError('')
@@ -188,8 +275,9 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
                   : {}),
             },
           )
-        : await api<Plan>('schedules', 'POST', { week })
+        : await api<Plan>('schedules', 'POST', { week, usePersonalized })
       showPlan(next)
+      setEstimatePreview(undefined)
       setPopup(mode === 'accept' ? 'done' : undefined)
       if (mode === 'plan' || context?.expiredBlocks) setVersion(v => v + 1)
       if (mode === 'accept') void refresh()
@@ -225,6 +313,29 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
       setBusy(false)
     }
   }
+  async function adoptLatestEstimates() {
+    if (!plan) return
+    setBusy(true)
+    setError('')
+    try {
+      // 普通重排保留原快照；显式采纳才让服务端从规则基准重算 145，
+      // 并在同一次全周重排中保留锁定块和反馈需求。
+      const next = await api<Plan>('schedules/' + plan.id, 'PATCH', {
+        version: plan.version,
+        replan: true,
+        adoptEstimates: true,
+      })
+      showPlan(next)
+      setVersion(v => v + 1)
+      setPopup('compare')
+      setNotice('已按最新历史建议与原始规则基准重新计算，请核对新预览后再接受。')
+      void refresh()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setBusy(false)
+    }
+  }
   const err = error && (
     <p className="error" role="alert">
       {error}{' '}
@@ -238,6 +349,39 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
       </button>
     </p>
   )
+  const advicePreview = estimatePreview?.week === week ? estimatePreview : undefined
+  const showEstimateSetup = !plan && context !== undefined &&
+    (estimateLoading || !!estimateError || (advicePreview?.estimates.length ?? 0) > 0)
+  const adviceChoicesReady = !!freshAdvice && !freshAdvice.historyUnavailable &&
+    !adviceLoading && !adviceError && latestAdviceChanges.length > 0
+  const changedFromText = [...new Set(latestAdviceChanges.map(({ current }) => current.estimateMin))].join(' / ')
+  const changedToText = [...new Set(latestAdviceChanges.map(({ latest }) => latest.estimateMin))].join(' / ')
+  const estimateWhy = (estimate: EstimateAdvice) => {
+    if (usePersonalized) return estimate.estimateBasis
+    if (estimate.estimateSource === 'personalized') {
+      const medianRatio = estimate.medianRatio ?? estimate.factor
+      return `${estimate.course ? estimate.course + ' · ' : ''}近 ${estimate.sampleCount} 次用时中位比 ${medianRatio.toFixed(2)} · 已关闭，采用规则 ${estimate.baseEstimateMin} 分钟（开启后建议 ${estimate.estimateMin} 分钟）`
+    }
+    return `${estimate.estimateBasis} · 当前已关闭，按规则值 ${estimate.baseEstimateMin} 分钟`
+  }
+  // 详情在生成前与估时预览共用 GET /api/estimates 的同一份服务端建议；
+  // 生成后（草稿/生效）改读快照 plan.estimates，不再使用过期的实时建议。
+  const adviceEstimatesFor = (assignmentId: string): (Estimate | EstimateAdvice)[] =>
+    plan
+      ? plan.estimates.filter(e => e.assignmentId === assignmentId)
+      : (advicePreview?.estimates ?? []).filter(e => e.assignmentId === assignmentId)
+  const detailDemandMinutes = (assignmentId: string) => {
+    const row = workload.get(assignmentId)
+    if (plan) return row?.minutes
+    const advice = adviceEstimatesFor(assignmentId)
+    if (!advice.length) return row?.minutes
+    const total = advice.reduce(
+      (sum, e) => sum + (usePersonalized ? e.estimateMin : (e.baseEstimateMin ?? e.estimateMin)),
+      0,
+    )
+    // weeklyWorkload 的本周需求 = 估时总需求 - 其他周已生效的预占。
+    return Math.max(0, total - (row?.reservedMinutes ?? 0))
+  }
   function detail(a: Assignment) {
     setPopup(a)
     setPicked(a.id)
@@ -301,6 +445,86 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
           )}
         </div>
       </div>
+      {showEstimateSetup && (
+        <section className="estimateSetup" aria-label="个性化估时设置">
+          <div className="estimateTop">
+            <label className="estimateSwitch">
+              <input
+                type="checkbox"
+                checked={usePersonalized}
+                onChange={e => setUsePersonalized(e.target.checked)}
+              />
+              <span>
+                <b>参考我的历史耗时</b>
+                <small>只根据本人同课程已完成任务的实际 / 规则用时中位比调整本次新任务估时，可随时关闭。</small>
+              </span>
+            </label>
+            <span className={'estimateState ' + (usePersonalized ? 'on' : '')}>
+              {usePersonalized ? '已开启' : '已关闭'}
+            </span>
+            <button
+              type="button"
+              className="outline estimateExpand"
+              aria-expanded={showEstimates}
+              onClick={() => setShowEstimates(v => !v)}
+            >
+              {showEstimates ? '收起估时预览' : '展开估时预览'}
+            </button>
+          </div>
+          {advicePreview?.historyUnavailable && (
+            <p className="estimateAlert" role="status">
+              历史耗时暂时无法读取，当前按规则估时预览。仍可直接生成规则排期。
+              <button type="button" onClick={() => setUsePersonalized(false)}>关闭开关</button>
+            </p>
+          )}
+          {estimateLoading && !advicePreview && <p className="muted estimateLoading">正在读取估时建议…</p>}
+          {estimateError && (
+            <p className="error" role="alert">
+              读取估时建议失败：{estimateError}
+              <button type="button" onClick={() => setEstimateReload(n => n + 1)}>重试</button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUsePersonalized(false)
+                  setEstimateReload(n => n + 1)
+                }}
+              >
+                关闭开关，使用规则估时
+              </button>
+            </p>
+          )}
+          {showEstimates && advicePreview && (
+            <div className="estimateTableWrap">
+              <table className="estimateTable">
+                <thead>
+                  <tr><th>任务</th><th>规则值</th><th>历史建议</th><th>实际采用</th></tr>
+                </thead>
+                <tbody>
+                  {advicePreview.estimates.map(item => (
+                    <tr key={item.taskId}>
+                      <td>
+                        <b>{item.title}</b>
+                        <small>{estimateWhy(item)}</small>
+                      </td>
+                      <td>{item.baseEstimateMin} 分钟</td>
+                      <td>{item.estimateSource === 'personalized' ? item.estimateMin + ' 分钟' : '暂无（按规则）'}</td>
+                      <td>
+                        <strong>{usePersonalized ? item.estimateMin : item.baseEstimateMin} 分钟</strong>
+                        <small>{usePersonalized ? estimateSourceLabel(item) : '规则估时 · 未启用历史'}</small>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="muted estimateHint">
+                {usePersonalized
+                  ? `已开启：采用服务端给出的建议；有效样本满 ${advicePreview.minimumSampleCount} 条才提供个性化建议，不足或历史不可用时自动回退规则。`
+                  : '已关闭：本次生成采用规则值。上方仍展示可参考的历史建议；打开开关后生成排期才会采用建议值。'}
+              </p>
+            </div>
+          )}
+        </section>
+      )}
       {!popup && err}
       {!popup && notice && <p className="notice success-note" role="status">{notice}</p>}
       {progressError && (
@@ -687,12 +911,73 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
             生效后保留已有时间块，仍可补排新作业，或为未完成任务追加时间。
           </p>
           {missing > 0 && <p className="banner">仍有 {duration(missing)} 未排入。</p>}
+          {plan && plan.usePersonalized && (
+            <div className="adviceCheck">
+              {adviceLoading && <p className="muted">正在核对最新历史估时建议…</p>}
+              {adviceError && (
+                <p className="error" role="alert">
+                  无法核对最新估时建议：{adviceError}。仍可按当前草稿 V{plan.version} 的估时快照接受。
+                </p>
+              )}
+              {!adviceLoading && !adviceError && freshAdvice?.historyUnavailable && (
+                <p className="banner">历史耗时暂时无法读取，无法显示最新建议；当前草稿仍按 V{plan.version} 的估时快照。</p>
+              )}
+              {!adviceLoading && !adviceError && freshAdvice && !freshAdvice.historyUnavailable && freshAdvice.changed && (
+                <div className="estimateChanged" role="status">
+                  <strong>估时建议已变化，请在接受前查看最新值</strong>
+                  {latestAdviceChanges.length > 0 ? (
+                    <ul>
+                      {latestAdviceChanges.map(({ current, latest }) => (
+                        <li key={latest.taskId}>
+                          <b>{latest.title}</b>：草稿 {current.estimateMin} 分钟（{estimateSourceLabel(current)}）
+                          {' '}→ 最新 {latest.estimateMin} 分钟（{estimateSourceLabel(latest)}）
+                          {current.sampleCount !== latest.sampleCount && (
+                            <small> · 有效样本 {current.sampleCount} → {latest.sampleCount}</small>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : <p>最新建议与草稿快照不同，请刷新后重新核对。</p>}
+                  <p className="muted">
+                    默认保留当前草稿 V{plan.version} 的估时快照，不会静默改写；也可以按最新建议重新预览，
+                    服务端会从原始规则基准重算，并保留锁定块和已确认的反馈需求。
+                  </p>
+                </div>
+              )}
+              {!adviceLoading && !adviceError && freshAdvice && !freshAdvice.historyUnavailable && !freshAdvice.changed && (
+                <p className="muted">已核对最新历史估时建议，与当前草稿一致。</p>
+              )}
+            </div>
+          )}
           {err}
           <div className="actions">
             <button onClick={close}>再检查一下</button>
-            <button disabled={busy} className="primary" onClick={() => void execute('accept')}>
-              确认接受
-            </button>
+            {adviceChoicesReady ? (
+              <>
+                <button
+                  className="outline"
+                  disabled={busy}
+                  onClick={() => void adoptLatestEstimates()}
+                >
+                  按 {changedToText} 重新预览
+                </button>
+                <button
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => void execute('accept')}
+                >
+                  保留 {changedFromText}
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busy || (plan?.usePersonalized === true && !adviceError && !freshAdvice)}
+                className="primary"
+                onClick={() => void execute('accept')}
+              >
+                确认接受
+              </button>
+            )}
           </div>
         </Modal>
       )}
@@ -829,19 +1114,33 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
             </p>
             {workload.has(popup.id) && (
               <p className="muted">
-                其他周已安排 {workload.get(popup.id)?.reservedMinutes} 分钟 · 本周需求 {workload.get(popup.id)?.minutes} 分钟（含已排入）
+                其他周已安排 {workload.get(popup.id)?.reservedMinutes} 分钟 · 本周需求 {detailDemandMinutes(popup.id) ?? 0} 分钟（含已排入）
               </p>
             )}
-            {plan?.estimates
-              .filter((e) => e.assignmentId === popup.id)
-              .map((e) => (
-                <details key={e.taskId}>
-                  <summary>
-                    {e.title} · {e.estimateMin} 分钟
-                  </summary>
-                  {e.basis}
-                </details>
-              ))}
+            {adviceEstimatesFor(popup.id).map((e) => {
+              // 生成前用与估时预览相同的服务端建议；关闭开关时实际采用规则基准。
+              // 生成后直接展示 plan.estimates 的草稿/生效快照。
+              const view = plan || usePersonalized
+                ? e
+                : {
+                    ...e,
+                    estimateMin: e.baseEstimateMin ?? e.estimateMin,
+                    estimateSource: e.estimateSource === 'personalized' ? 'rules' : e.estimateSource,
+                    estimateBasis: estimateWhy(e as EstimateAdvice),
+                    fallbackReason: e.estimateSource === 'personalized' ? 'disabled' : e.fallbackReason,
+                    factor: 1,
+                    medianRatio: null,
+                  }
+              return (
+                <div className="estimateCard" key={e.taskId}>
+                  <div className="estimateCardHead">
+                    <b>{e.title}</b>
+                    <strong>{view.estimateMin} 分钟</strong>
+                  </div>
+                  <EstimateNote estimate={view} />
+                </div>
+              )
+            })}
             {items
               .filter((b) => b.assignmentId === popup.id)
               .map((b) => (

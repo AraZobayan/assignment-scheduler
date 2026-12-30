@@ -42,6 +42,39 @@ type Decision = {
 }
 export type ChangeKind = 'added' | 'removed' | 'moved' | 'locked' | 'unlocked' | 'kept'
 type Summary = { scheduledMinutes: number; unscheduledMinutes: number; itemCount: number; taskCount: number }
+export type Estimate = {
+  taskId: string
+  assignmentId: string
+  title: string
+  course?: string
+  estimateMin: number
+  // 手工估时没有可信的规则基准，服务端返回 null，不能拿手工分钟数冒充基准。
+  baseEstimateMin: number | null
+  remainingMin?: number
+  sampleCount: number
+  factor: number
+  // 历史原始中位比；factor 是夹紧到 0.75–1.75 后的实际采用系数。
+  medianRatio?: number | null
+  risk?: string
+  source: string
+  basis: string
+  estimateSource?: string
+  estimateBasis?: string
+  fallbackReason?: string | null
+}
+export type EstimateAdvice = Pick<
+  Estimate,
+  'taskId' | 'assignmentId' | 'title' | 'course' | 'baseEstimateMin' | 'estimateMin'
+  | 'sampleCount' | 'factor' | 'medianRatio' | 'estimateSource' | 'estimateBasis' | 'fallbackReason'
+>
+export type EstimatePreview = {
+  week: string
+  minimumSampleCount: number
+  historyUnavailable: boolean
+  usePersonalized?: boolean | null
+  changed?: boolean
+  estimates: EstimateAdvice[]
+}
 export type Plan = {
   id: string
   week: string
@@ -59,15 +92,10 @@ export type Plan = {
     suggestions: { detail: string }[]
   }[]
   risks: { taskId: string; message: string }[]
-  estimates: {
-    taskId: string
-    assignmentId: string
-    title: string
-    estimateMin: number
-    basis: string
-  }[]
+  estimates: Estimate[]
   summary: Summary
   preferences: { bufferRatio: number }
+  usePersonalized: boolean
   decisions: Record<string, Decision | null>
   comparison: {
     version: number

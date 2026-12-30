@@ -841,3 +841,169 @@ test('历史样本严格认可规则基线：手工估时任务完成后不再�
     422,
   )
 })
+
+test('真实进度查询：规则 100 → 个性化 140 → 反馈还需 90 → 完成入历史，基准仍为 100 且同一任务只有一条样本', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const repository = new PgScheduleRepository(database)
+  let clock = new Date('2027-03-01T00:00:00.000Z')
+  const now = () => new Date(clock)
+  const scheduleService = new ScheduleService({
+    repository,
+    now,
+    listCompletedTasks,
+    historyDatabase: database,
+    listCompletedTaskKeys: (owner, tx) => listCompletedTaskKeys(database, owner, tx),
+  })
+  const progressService = new ProgressService({ database, scheduleRepository: repository, now })
+  const owner = randomUUID()
+  const preferences = { bufferRatio: 0, minChunk: 15, maxChunk: 120 }
+  const assignment = (id, title = '首页原型') => ({
+    id, course: '交互设计', title, dueAt: '2027-03-20T23:59:00',
+    deliverable: 'Figma 原型', constraints: '', status: 'confirmed',
+  })
+
+  // 用真实的 schedule/progress 写入三条已完成样本：基准 100，实际 120/150/140。
+  const seedAssignments = [assignment('old-a'), assignment('old-b'), assignment('old-c')]
+  const seedDraft = await scheduleService.generate(owner, {
+    week: '2027-03-01',
+    availability: [{ start: '2027-03-01T09:00', end: '2027-03-01T18:00', confidence: 'confirmed' }],
+    preferences,
+  }, { assignments: seedAssignments })
+  assert.deepEqual(seedDraft.estimates.map(e => e.estimateMin), [100, 100, 100])
+  await scheduleService.accept(owner, seedDraft.id, { version: seedDraft.version })
+  clock = new Date('2027-03-01T12:00:00.000Z')
+  for (const [index, actualMinutes] of [120, 150, 140].entries()) {
+    const task = seedDraft.estimates[index]
+    const item = seedDraft.items.find(row => row.taskId === task.taskId)
+    await progressService.record(owner, seedDraft.id, item.id, {
+      scheduleVersion: seedDraft.version,
+      revision: 0,
+      actualMinutes,
+      remainingMinutes: 0,
+      status: 'done',
+    })
+  }
+  const seeded = await listCompletedTasks(database, owner)
+  assert.equal(seeded.length, 3)
+  assert.ok(seeded.every(row => row.baseEstimateMin === 100))
+
+  // 同一份真实历史让新任务从规则 100 得到个性化 140。
+  clock = new Date('2027-03-08T00:00:00.000Z')
+  const target = assignment('target')
+  const draft = await scheduleService.generate(owner, {
+    week: '2027-03-08',
+    usePersonalized: true,
+    availability: [{ start: '2027-03-08T09:00', end: '2027-03-08T10:00', confidence: 'confirmed' }],
+    preferences,
+  }, { assignments: [target] })
+  const targetTask = draft.estimates[0]
+  assert.equal(targetTask.estimateMin, 140)
+  assert.equal(targetTask.baseEstimateMin, 100)
+  assert.equal(targetTask.estimateSource, 'personalized')
+  assert.equal(targetTask.sampleCount, 3)
+  assert.equal(draft.summary.scheduledMinutes, 60)
+  await scheduleService.accept(owner, draft.id, { version: draft.version })
+
+  clock = new Date('2027-03-08T01:20:00.000Z')
+  const partial = await progressService.record(owner, draft.id, draft.items[0].id, {
+    scheduleVersion: draft.version,
+    revision: 0,
+    actualMinutes: 65,
+    remainingMinutes: 90,
+    status: 'partial',
+  })
+  assert.equal(partial.tasks[0].actualMinutes, 65)
+  assert.equal(partial.tasks[0].remainingMinutes, 90)
+
+  // 完成后入历史：同一任务的基准仍来自原始规则 100，而不是个性化的 140。
+  const done = await progressService.record(owner, draft.id, draft.items[0].id, {
+    scheduleVersion: draft.version,
+    revision: 1,
+    actualMinutes: 65,
+    remainingMinutes: 0,
+    status: 'done',
+  })
+  assert.equal(done.tasks[0].completed, true)
+  const completed = await listCompletedTasks(database, owner)
+  const targetRows = completed.filter(row => row.assignmentId === 'target')
+  assert.equal(targetRows.length, 1)
+  assert.equal(targetRows[0].baseEstimateMin, 100)
+  assert.equal(targetRows[0].actualMinutes, 65)
+  const targetKeys = (await listCompletedTaskKeys(database, owner))
+    .filter(key => key.assignmentId === 'target')
+  assert.equal(targetKeys.length, 1)
+  const stored = await repository.get(draft.id)
+  assert.equal(stored.input.tasks[0].baseEstimateMin, 100)
+  assert.equal(stored.input.tasks[0].estimateMin, 140)
+})
+
+test('用例 06 回归：已投入 65、还需 90、未来已有 30 时只追加 60', async t => {
+  const database = await openDatabase()
+  t.after(() => database.close())
+  const repository = new PgScheduleRepository(database)
+  let clock = new Date('2027-02-14T00:50:00.000Z') // 周日 08:50（北京时间）
+  const now = () => new Date(clock)
+  const scheduleService = new ScheduleService({
+    repository,
+    now,
+    listCompletedTaskKeys: (owner, tx) => listCompletedTaskKeys(database, owner, tx),
+  })
+  const progressService = new ProgressService({ database, scheduleRepository: repository, now })
+  const owner = randomUUID()
+  const assignment = {
+    id: 'demo-06', course: '数据库系统', title: 'SQL 查询优化',
+    dueAt: '2027-02-14T21:00:00+08:00', deliverable: '分析报告', constraints: '10页',
+    status: 'confirmed',
+  }
+  const draft = await scheduleService.generate(owner, {
+    week: '2027-02-08',
+    availability: [
+      { id: 'progress-1', start: '2027-02-14T09:00', end: '2027-02-14T09:40', confidence: 'confirmed' },
+      { id: 'progress-2', start: '2027-02-14T09:40', end: '2027-02-14T10:50', confidence: 'confirmed' },
+      { id: 'progress-3', start: '2027-02-14T11:00', end: '2027-02-14T12:00', confidence: 'confirmed' },
+    ],
+    preferences: { minChunk: 15, maxChunk: 60, bufferRatio: 0 },
+  }, { assignments: [assignment] })
+  assert.equal(draft.estimates[0].estimateMin, 100)
+  assert.equal(draft.summary.scheduledMinutes, 100)
+  assert.deepEqual(
+    [...draft.items].sort((a, b) => Date.parse(a.start) - Date.parse(b.start)).map(item => item.minutes),
+    [40, 60],
+  )
+  await scheduleService.accept(owner, draft.id, { version: draft.version })
+
+  clock = new Date('2027-02-14T02:10:00.000Z') // 周日 10:10（北京时间）
+  const saved = await progressService.record(owner, draft.id, draft.items[0].id, {
+    scheduleVersion: draft.version,
+    revision: 0,
+    actualMinutes: 65,
+    remainingMinutes: 90,
+    status: 'partial',
+  })
+  assert.equal(saved.tasks[0].actualMinutes, 65)
+  assert.equal(saved.tasks[0].remainingMinutes, 90)
+
+  const body = {
+    version: 1,
+    progressVersion: 1,
+    taskId: draft.estimates[0].taskId,
+    remainingMinutes: 90,
+  }
+  const preview = await scheduleService.recover(owner, draft.id, body)
+  assert.equal(preview.futureMinutes, 30, '09:40–10:40 的时间块还剩 30 分钟可用')
+  assert.equal(preview.extraMinutes, 60)
+  assert.equal(preview.changed, true)
+  assert.equal(preview.items.length, 1)
+  assert.equal(preview.items[0].minutes, 60)
+
+  const confirmed = await scheduleService.recover(owner, draft.id, { ...body, preview }, true)
+  assert.equal(confirmed.version, 2)
+  assert.equal(confirmed.status, 'ACTIVE')
+  assert.equal(confirmed.items.length, 3)
+  assert.equal(
+    confirmed.items.filter(item => item.taskId === draft.estimates[0].taskId)
+      .reduce((sum, item) => sum + item.minutes, 0),
+    160,
+  )
+})

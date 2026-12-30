@@ -41,7 +41,15 @@ export function filterCompletedTasks({ assignments, tasks, completedTasks = [] }
  * initialMin 始终是扣除其他周之前的需求，重复重排时不能反复减。
  * 已完成任务统一在这里剔除，保证生成、周查询、重排、接受、补排走同一规则。
  */
-export function weeklyWorkload({ week, now, assignments, tasks, otherPlans, completedTasks = [] }) {
+export function weeklyWorkload({
+  week,
+  now,
+  assignments,
+  tasks,
+  otherPlans,
+  completedTasks = [],
+  estimateGeneratedTasks,
+}) {
   const bounds = weekBounds(week)
   const start = Math.max(bounds.startMs, now)
   const dueEligible = assignments.filter(a => start < bounds.endMs && parseInstant(a.dueAt).getTime() > start)
@@ -89,7 +97,7 @@ export function weeklyWorkload({ week, now, assignments, tasks, otherPlans, comp
   const normalized = normalizeScheduleInput({
     week, now, assignments: eligible,
     tasks: provided.map(t => ({ ...t, remainingMin: t?.initialMin ?? t?.remainingMin })),
-  })
+  }, { estimateGeneratedTasks })
   const totals = new Map()
   const adjusted = normalized.tasks.map(t => {
     const initialMin = t.remainingMin
@@ -113,7 +121,13 @@ export function sameWorkload(stored, latest) {
   const current = new Map(latest.tasks.map(t => [t.id, t]))
   return current.size === stored.length && stored.every(t => {
     const match = current.get(t.id)
-    return match?.assignmentId === t.assignmentId && match.remainingMin === t.remainingMin &&
+    // 只比较扣减跨周预占之后的 remainingMin 会漏掉“总需求不同、恰好被
+    // 其他周预占成同一数值”的旧草稿。必须是扣减前的 initialMin 也一致。
+    const storedInitial = t.initialMin ?? t.remainingMin
+    const latestInitial = match?.initialMin ?? match?.remainingMin
+    return match?.assignmentId === t.assignmentId &&
+      latestInitial === storedInitial &&
+      match.remainingMin === t.remainingMin &&
       (match.demandVersion ?? 0) === (t.demandVersion ?? 0)
   })
 }

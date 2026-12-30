@@ -7,7 +7,7 @@ import { ReminderService } from '../reminders/service.js'
 import { reminderRoutes } from '../reminders/routes.js'
 import { PgScheduleRepository } from './repository.js'
 import { ProgressService } from '../progress/service.js'
-import { listCompletedTaskKeys } from '../progress/history.js'
+import { listCompletedTaskKeys, listCompletedTasks } from '../progress/history.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -53,6 +53,9 @@ export async function scheduleRoutes(app, options = {}) {
         (database ? (owner, tx) => listCompletedTaskKeys(database, owner, tx) : undefined),
       timetable: database ? owner => getTimetable(database, owner) : undefined,
       now: options.now,
+      listCompletedTasks: options.listCompletedTasks ?? options.readHistory ??
+        (database ? listCompletedTasks : undefined),
+      historyDatabase: database,
     })
   }
 
@@ -144,6 +147,16 @@ export async function scheduleRoutes(app, options = {}) {
       const week = normalizeWeek(request.query.week, service.clockNowMs())
       const owner = ownerOf(request)
       return await service.weekView(owner, week, await resolveAssignments(request, owner))
+    } catch (error) {
+      return sendError(app, reply, error)
+    }
+  })
+
+  app.get('/api/estimates', async (request, reply) => {
+    try {
+      const owner = ownerOf(request)
+      const assignments = await resolveAssignments(request, owner)
+      return reply.send(await service.estimates(owner, request.query?.week, { assignments }))
     } catch (error) {
       return sendError(app, reply, error)
     }

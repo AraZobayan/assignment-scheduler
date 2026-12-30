@@ -1,5 +1,7 @@
 import { planTasksForAssignments, ruleBaselineMinutes } from './planner.js'
 
+export { personalizeEstimate, PERSONALIZED_ESTIMATE_CONFIG } from './estimates.js'
+
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
 const DAY_MS = 24 * HOUR_MS
@@ -202,11 +204,19 @@ function normalizePreferences(raw = {}) {
   return { minChunk, maxChunk, bufferRatio, confidenceFactors }
 }
 
+// 新快照显式区分估时和反馈。旧快照中，首次采纳把总需求设为估时，
+// 有独立总需求的旧任务则按反馈保护，避免重排覆盖学生确认过的工时。
+export function demandSourceOf(task) {
+  if (task.demandSource) return task.demandSource
+  if (task.demandVersion > 0 && task.initialMin !== task.estimateMin) return 'feedback'
+  return task.estimateSource ?? 'provided'
+}
+
 /**
  * 校验并归一化排期输入。时间统一转成毫秒，任务补齐所属作业的课程、标题与截止时间。
  * 返回的对象可被 generatePlan 直接复用，也供 PATCH 校验使用。
  */
-export function normalizeScheduleInput(input = {}) {
+export function normalizeScheduleInput(input = {}, normalizeOptions = {}) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw validationError('排期输入必须是对象')
   }
@@ -247,9 +257,14 @@ export function normalizeScheduleInput(input = {}) {
 
   // 任务列表缺省、为空或只覆盖部分作业时，用规则规划补齐未覆盖的已确认作业，
   // 保证空任务列表不会产出空排期，也不会静默遗漏某份已确认作业。
+  // 只有这里新生成的任务才接受可信的估时建议；调用方提供的任务与跨周快照原样保留。
+  const acceptGeneratedEstimate = generated => {
+    const suggestion = normalizeOptions.estimateGeneratedTasks?.(generated, assignmentMap.get(generated.assignmentId))
+    return suggestion && typeof suggestion === 'object' ? { ...generated, ...suggestion } : generated
+  }
   let taskInput
   if (input.tasks == null || (Array.isArray(input.tasks) && input.tasks.length === 0)) {
-    taskInput = planTasksForAssignments(assignments)
+    taskInput = planTasksForAssignments(assignments).map(acceptGeneratedEstimate)
   } else if (!Array.isArray(input.tasks)) {
     throw validationError('tasks 必须是数组')
   } else {
@@ -272,7 +287,7 @@ export function normalizeScheduleInput(input = {}) {
           id = `${generated.id}-${suffix}`
         }
         usedIds.add(id)
-        taskInput.push({ ...generated, id })
+        taskInput.push(acceptGeneratedEstimate({ ...generated, id }))
       }
     }
   }
@@ -314,7 +329,28 @@ export function normalizeScheduleInput(input = {}) {
       raw.estimateBasis == null
         ? '调用方提供估时'
         : String(raw.estimateBasis).trim().slice(0, 500)
-    const baseEstimateMin = ruleBaselineMinutes({ estimateSource, estimateMin, baseEstimateMin: raw.baseEstimateMin })
+    // baseEstimateMin 永远是原始规则基准，不随个性化估时、反馈剩余工时或重排改变。
+    // 只有服务端生成且带可信来源的任务才有基准；手工估时返回 null。
+    const baseEstimateMin = ruleBaselineMinutes({
+      estimateSource,
+      estimateMin,
+      baseEstimateMin: raw.baseEstimateMin,
+    })
+    const sampleCount =
+      Number.isInteger(raw.sampleCount) && raw.sampleCount >= 0
+        ? Math.min(raw.sampleCount, 1000)
+        : 0
+    const factor =
+      typeof raw.factor === 'number' && Number.isFinite(raw.factor) && raw.factor > 0
+        ? raw.factor
+        : 1
+    const fallbackReason =
+      raw.fallbackReason == null ? null : String(raw.fallbackReason).trim().slice(0, 60) || null
+    // 中位比是历史原始统计值，factor 是夹紧到上下限后的实际采用系数。
+    const medianRatio =
+      typeof raw.medianRatio === 'number' && Number.isFinite(raw.medianRatio) && raw.medianRatio > 0
+        ? raw.medianRatio
+        : null
     tasks.push({
       id,
       assignmentId: assignment.id,
@@ -322,14 +358,19 @@ export function normalizeScheduleInput(input = {}) {
       title: raw.title == null ? assignment.title : String(raw.title),
       dueAtMs: assignment.dueAtMs,
       estimateMin,
+      baseEstimateMin,
       remainingMin,
+      sampleCount,
+      factor,
+      medianRatio,
       // 保留服务端确认过的总需求，后续工作量和重排不能因重新规范化而丢失。
       initialMin: limit,
       demandVersion,
+      demandSource: demandSourceOf(raw),
       risk,
       estimateSource,
       estimateBasis,
-      baseEstimateMin,
+      fallbackReason,
     })
     taskIds.add(id)
   })
@@ -433,6 +474,7 @@ export function normalizeScheduleInput(input = {}) {
     availability,
     blocked,
     scopeDays,
+    usePersonalized: input.usePersonalized === true,
   }
 }
 
