@@ -275,6 +275,8 @@ test('服务端：默认关闭使用规则；客户端伪造的系数、样本�
   })
   const manualTask = {
     id: 'manual-task',
+    demandSource: 'feedback',
+    demandVersion: 8,
     assignmentId: 'a-new',
     title: '手工拆分',
     estimateMin: 60,
@@ -303,6 +305,9 @@ test('服务端：默认关闭使用规则；客户端伪造的系数、样本�
   assert.equal(draft.estimates[0].factor, 1)
   assert.equal(draft.estimates[0].estimateSource, 'provided')
   assert.equal(draft.estimates[0].estimateBasis, '手工估时')
+  const stored = service.repository.get(draft.id).input.tasks[0]
+  assert.equal(stored.demandSource, 'provided')
+  assert.equal(stored.demandVersion, 0)
   assert.equal(draft.estimates[0].fallbackReason, null)
 
   const second = createService({ listCompletedTasks: null })
@@ -562,6 +567,7 @@ test('服务端：还需 90 分钟时按 90 更新需求，沿用 140 的快照�
   assert.equal(raw.input.tasks[0].initialMin, 90)
   assert.equal(raw.input.tasks[0].remainingMin, 90)
   assert.equal(raw.input.tasks[0].demandVersion, 1)
+  assert.equal(raw.input.tasks[0].demandSource, 'feedback')
   assert.equal(raw.input.tasks[0].estimateMin, 140)
   assert.equal(raw.input.tasks[0].baseEstimateMin, 100)
   assert.equal(raw.input.tasks[0].sampleCount, 3)
@@ -780,6 +786,68 @@ test('服务端：最新 140→145 时普通重排保留原快照，主动采纳
   assert.equal(active.estimates[0].estimateMin, 145)
 })
 
+test('连续采纳 140 → 145 → 150 后，排入量、缺口和下周需求均以最后一次采纳为准', async () => {
+  const history = sampleHistory()
+  const { service, repository, assignments } = createService({
+    history, assignments: [newAssignment({ dueAt: '2030-01-21T21:00' })],
+  })
+  let draft = await service.generate('alice', {
+    week: WEEK, availability: AVAILABILITY, usePersonalized: true,
+  })
+  assert.equal(draft.summary.scheduledMinutes, 140)
+  for (const [index, minutes] of [145, 150].entries()) {
+    history.push({
+      assignmentId: 'old-' + index, taskId: 'task-' + index, course: COURSE,
+      baseEstimateMin: 100, actualMinutes: 160, completedAt: `2030-01-0${index + 4}T11:00Z`,
+    })
+    draft = await service.patch('alice', draft.id, {
+      version: draft.version, replan: true, adoptEstimates: true,
+    })
+    assert.equal(draft.estimates[0].estimateMin, minutes)
+    assert.equal(draft.estimates[0].remainingMin, minutes)
+    assert.equal(draft.summary.scheduledMinutes, minutes)
+    assert.equal(draft.summary.unscheduledMinutes, 0)
+  }
+  const task = repository.get(draft.id).input.tasks[0]
+  assert.equal(task.initialMin, 150)
+  assert.equal(task.demandVersion, 2)
+  assert.equal(task.demandSource, 'personalized')
+  await service.accept('alice', draft.id, { version: draft.version })
+  const next = await service.weekView('alice', '2030-01-14', assignments)
+  assert.equal(next.workload[0].reservedMinutes, 150)
+  assert.equal(next.workload[0].minutes, 0)
+})
+
+test('主动采纳时历史查询失败不写入草稿，恢复后能用原版本重试', async () => {
+  const history = sampleHistory()
+  let offline = false
+  const { service, repository } = createService({
+    listCompletedTasks: async () => {
+      if (offline) throw new Error('offline')
+      return history
+    },
+  })
+  const draft = await service.generate('alice', {
+    week: WEEK, availability: AVAILABILITY, usePersonalized: true,
+  })
+  history.push({
+    assignmentId: 'old-4', taskId: 'task-4', course: COURSE,
+    baseEstimateMin: 100, actualMinutes: 160, completedAt: '2030-01-04T11:00Z',
+  })
+  assert.equal((await service.estimates('alice', WEEK)).estimates[0].estimateMin, 145)
+  const before = repository.get(draft.id)
+  const adopt = () => service.patch('alice', draft.id, {
+    version: draft.version, replan: true, adoptEstimates: true,
+  })
+  offline = true
+  await assert.rejects(adopt, { code: 'ESTIMATE_HISTORY_UNAVAILABLE', statusCode: 503 })
+  assert.deepEqual(repository.get(draft.id), before)
+  offline = false
+  const retried = await adopt()
+  assert.equal(retried.version, draft.version + 1)
+  assert.equal(retried.summary.scheduledMinutes, 145)
+})
+
 test('服务端：主动采纳新估时时保留学生确认过的反馈需求（initialMin/remainingMin/demandVersion）', async () => {
   const history = sampleHistory()
   const { service, repository } = createService({ history })
@@ -789,7 +857,7 @@ test('服务端：主动采纳新估时时保留学生确认过的反馈需求�
   // 只有 ACTIVE 计划会通过 recover 写入反馈需求；这里构造同样的草稿快照验证采纳逻辑。
   const raw = repository.get(draft.id)
   raw.input.tasks[0] = {
-    ...raw.input.tasks[0], initialMin: 90, remainingMin: 90, demandVersion: 1,
+    ...raw.input.tasks[0], initialMin: 90, remainingMin: 90, demandVersion: 1, demandSource: 'feedback',
   }
   repository.records.set(draft.id, raw)
 
@@ -808,9 +876,30 @@ test('服务端：主动采纳新估时时保留学生确认过的反馈需求�
   assert.equal(stored.initialMin, 90)
   assert.equal(stored.remainingMin, 90)
   assert.equal(stored.demandVersion, 1)
+  assert.equal(stored.demandSource, 'feedback')
   assert.equal(stored.estimateMin, 145)
   const active = await service.accept('alice', draft.id, { version: adopted.version })
   assert.equal(active.status, 'ACTIVE')
+})
+
+test('采纳建议时保护与估时相等的明确反馈，并兼容没有来源字段的旧快照', () => {
+  const { service } = createService()
+  const task = { id: 't', estimateSource: 'personalized', estimateMin: 140, demandVersion: 1 }
+  const latest = { estimates: [{
+    taskId: 't', estimateSource: 'personalized', estimateMin: 150, baseEstimateMin: 100,
+    sampleCount: 5, factor: 1.5, medianRatio: 1.5,
+  }] }
+  for (const [source, before, after] of [
+    ['feedback', 140, 140],
+    [undefined, 90, 90],
+    [undefined, 140, 150],
+  ]) {
+    const input = { tasks: [{ ...task, demandSource: source, initialMin: before, remainingMin: before }] }
+    const [adopted] = service.adoptDraftEstimates({ input }, latest).tasks
+    assert.equal(adopted.initialMin, after)
+    assert.equal(adopted.remainingMin, after)
+    assert.equal(adopted.demandSource, after === 150 ? 'personalized' : 'feedback')
+  }
 })
 
 test('sameWorkload：同时核对跨周扣减前的 initialMin、扣减后的 remainingMin 与 demandVersion', () => {

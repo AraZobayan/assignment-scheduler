@@ -204,6 +204,14 @@ function normalizePreferences(raw = {}) {
   return { minChunk, maxChunk, bufferRatio, confidenceFactors }
 }
 
+// 新快照显式区分估时和反馈。旧快照中，首次采纳把总需求设为估时，
+// 有独立总需求的旧任务则按反馈保护，避免重排覆盖学生确认过的工时。
+export function demandSourceOf(task) {
+  if (task.demandSource) return task.demandSource
+  if (task.demandVersion > 0 && task.initialMin !== task.estimateMin) return 'feedback'
+  return task.estimateSource ?? 'provided'
+}
+
 /**
  * 校验并归一化排期输入。时间统一转成毫秒，任务补齐所属作业的课程、标题与截止时间。
  * 返回的对象可被 generatePlan 直接复用，也供 PATCH 校验使用。
@@ -358,6 +366,7 @@ export function normalizeScheduleInput(input = {}, normalizeOptions = {}) {
       // 保留服务端确认过的总需求，后续工作量和重排不能因重新规范化而丢失。
       initialMin: limit,
       demandVersion,
+      demandSource: demandSourceOf(raw),
       risk,
       estimateSource,
       estimateBasis,

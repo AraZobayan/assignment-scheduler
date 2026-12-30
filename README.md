@@ -118,7 +118,7 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 | `GET /api/schedules?week=YYYY-MM-DD` | 返回周计划、已确认作业、跨周工时 `workload`、草稿失效标志和生效计划实时缺口 `currentGaps`。 |
 | `POST /api/schedules` | 传入 `week, availability, blocked, preferences, tasks`，可选 `usePersonalized`（默认 `false`）。服务器读取当前时间、已确认作业与课表，忽略请求中的 `now, assignments, fixedItems, lockedItems`，也不采用客户端传入的 `factor, sampleCount, baseEstimateMin, estimateSource, estimateBasis, history`。同一用户同一周重复生成返回 409 `SCHEDULE_EXISTS`。开启时只对本次自动生成的规则任务按当前 owner 的历史批量读取一次并重算；无足够样本或历史失败回退规则。 |
 | `GET /api/schedules/:id?version=N` | 读取当前或指定历史版本。`decisions` 解释时间块容量和约束，`comparison` 对比上一版。其他用户读到 404。 |
-| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?, adoptEstimates?}`，每次成功产生新版本。条件更新只允许写入仍为 DRAFT 且版本等于读取版本的记录，冲突返回 409。移动时间块会自动锁定，重排保留锁定块；普通全周重排保持估时快照，只有 `{replan:true, adoptEstimates:true}` 才从规则基准采纳最新建议并保留反馈需求。 |
+| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?, adoptEstimates?}`。仅允许修改版本匹配的草稿，冲突返回 409。移动时间块会自动锁定，重排保留锁定块。普通重排保留原估时。使用 `{replan:true, adoptEstimates:true}` 可反复采纳最新建议，学生已确认的反馈需求保持不变。采纳时历史读取失败返回 503 `ESTIMATE_HISTORY_UNAVAILABLE`，草稿和版本不变，恢复后可重试。 |
 | `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一有效版本并发接受时恰好一个请求成功，其余返回 409。重复接受返回 `SCHEDULE_ALREADY_ACCEPTED`，并发修改返回 `VERSION_CONFLICT`，作业或跨周工时变化返回 `STALE_ASSIGNMENTS`。 |
 | `POST /api/schedules/:id/supplement` | 传入 `{version}`，预览新增作业在空余容量中的安排和缺口，预览不写库。 |
 | `POST /api/schedules/:id/supplement/accept` | 传入 `{version, preview}`，服务端重新计算。结果变化时返回 409，确认成功生成新的 ACTIVE 版本。 |

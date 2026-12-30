@@ -12,6 +12,7 @@ import { ruleBaselineMinutes } from './planner.js'
 import {
   ScheduleError,
   dayKey,
+  demandSourceOf,
   generatePlan,
   normalizeDay,
   normalizeWeek,
@@ -233,6 +234,7 @@ function storedInput(normalized, workloadTasks = []) {
       factor: task.factor ?? 1,
       initialMin: initial.get(task.id) ?? task.remainingMin,
       demandVersion: task.demandVersion,
+      demandSource: task.demandSource,
       risk: task.risk,
       estimateSource: task.estimateSource,
       estimateBasis: task.estimateBasis,
@@ -302,14 +304,14 @@ export class ScheduleService {
     this.timetable = timetable
     this.now = now
     this.idFactory = idFactory
-    // A 的 listCompletedTasks(db, owner) 可以原样注入；单元测试也可注入只收 owner 的替身。
+    // 进度模块使用 (db, owner)，内存测试也可注入只接收 owner 的查询。
     this.listCompletedTasks = readHistory ?? listCompletedTasks
     this.historyDatabase = historyDatabase
   }
 
   /**
-   * 批量读取当前 owner 的已完成任务。历史查询失败或 A 的进度模块尚未合入时，
-   * 只降级为规则估时，不让整次排期失败，也不向正式数据库写演示记录。
+   * 按用户批量读取已完成任务。区分历史不可用和样本不足，
+   * 让新任务可以回退到规则估时，主动采纳失败时保留原草稿。
    */
   async loadHistory(owner) {
     if (typeof this.listCompletedTasks !== 'function') {
@@ -437,7 +439,9 @@ export class ScheduleService {
         estimateBasis: advice.estimateBasis,
         fallbackReason: advice.fallbackReason ?? null,
       }
-      if ((task.demandVersion ?? 0) > 0) return next
+      // 每次采纳都可能产生新版本。只有学生确认的反馈才固定总需求。
+      if (demandSourceOf(task) === 'feedback') return { ...next, demandSource: 'feedback' }
+      next.demandSource = advice.estimateSource
       next.initialMin = advice.estimateMin
       next.remainingMin = advice.estimateMin
       next.demandVersion = (task.demandVersion ?? 0) + 1
@@ -642,6 +646,7 @@ export class ScheduleService {
           const {
             initialMin: _initialMin,
             demandVersion: _demandVersion,
+            demandSource: _demandSource,
             baseEstimateMin: _baseEstimateMin,
             sampleCount: _sampleCount,
             factor: _factor,
@@ -818,6 +823,13 @@ export class ScheduleService {
     if (full) {
       const usePersonalized = record.input.usePersonalized === true
       historyResult = usePersonalized ? await this.loadHistory(owner) : undefined
+      if (adoptEstimates && historyResult?.unavailable) {
+        throw new ScheduleError(
+          'ESTIMATE_HISTORY_UNAVAILABLE',
+          '暂时无法读取历史耗时，原草稿已保留。请稍后重试，或按原草稿接受计划。',
+          503,
+        )
+      }
       estimateGeneratedTasks = this.generatedTaskEstimator(
         owner, usePersonalized, historyResult, nowMs,
       )
@@ -1169,7 +1181,9 @@ export class ScheduleService {
     record.input = {
       ...record.input, availability: addition.availability, blocked: addition.blocked,
       timetableVersion: profile.version, plannedAt: new Date(input.now).toISOString(),
-      tasks: record.input.tasks.map(t => t === task ? { ...t, initialMin, remainingMin, demandVersion } : t),
+      tasks: record.input.tasks.map(t => t === task
+        ? { ...t, initialMin, remainingMin, demandVersion, demandSource: 'feedback' }
+        : t),
     }
     // 取得用户行锁后，再检查其他周是否已经接手了同一任务。
     const validate = async tx => {

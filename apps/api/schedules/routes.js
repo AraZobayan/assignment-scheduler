@@ -7,7 +7,7 @@ import { ReminderService } from '../reminders/service.js'
 import { reminderRoutes } from '../reminders/routes.js'
 import { PgScheduleRepository } from './repository.js'
 import { ProgressService } from '../progress/service.js'
-import { listCompletedTaskKeys } from '../progress/history.js'
+import { listCompletedTaskKeys, listCompletedTasks } from '../progress/history.js'
 
 function sendError(app, reply, error) {
   if (error instanceof ScheduleError) {
@@ -43,21 +43,6 @@ export async function scheduleRoutes(app, options = {}) {
       }
       repository = new PgScheduleRepository(database)
     }
-    let listCompletedTasks = options.listCompletedTasks ?? options.readHistory
-    // A 的进度/历史模块合入后可直接被服务发现；尚未合入时视为历史不可用，
-    // 仍然允许规则估时和默认关闭的个性化开关。测试通过同名 option 注入替身。
-    if (!listCompletedTasks && database) {
-      try {
-        const historyModule = await import('../progress/history.js')
-        if (typeof historyModule.listCompletedTasks === 'function') {
-          listCompletedTasks = historyModule.listCompletedTasks
-        }
-      } catch (error) {
-        if (error?.code !== 'ERR_MODULE_NOT_FOUND') {
-          app.log?.warn?.({ err: error }, '无法加载已完成任务查询模块')
-        }
-      }
-    }
     service = new ScheduleService({
       repository,
       listAssignments: options.listAssignments,
@@ -68,7 +53,8 @@ export async function scheduleRoutes(app, options = {}) {
         (database ? (owner, tx) => listCompletedTaskKeys(database, owner, tx) : undefined),
       timetable: database ? owner => getTimetable(database, owner) : undefined,
       now: options.now,
-      listCompletedTasks,
+      listCompletedTasks: options.listCompletedTasks ?? options.readHistory ??
+        (database ? listCompletedTasks : undefined),
       historyDatabase: database,
     })
   }
