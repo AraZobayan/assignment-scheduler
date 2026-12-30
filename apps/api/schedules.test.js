@@ -56,6 +56,31 @@ test('未完成重排保留锁定块和其他任务，部分排入受缓冲限�
   assert.equal(repository.outbox.length, 2)
 })
 
+test('移动时遵守目标时段单块上限，延长时不能超过任务总需求', async () => {
+  const service = new ScheduleService({
+    now: () => new Date('2030-01-07T00:00Z'),
+    listAssignments: async () => [
+      { id: 'a', title: '原型', course: '设计', status: 'confirmed', dueAt: '2030-01-07T20:00' },
+    ],
+  })
+  const draft = await service.generate('alice', {
+    week: '2030-01-07',
+    availability: [
+      { start: '2030-01-07T09:00', end: '2030-01-07T11:00', confidence: 'confirmed' },
+      { start: '2030-01-07T14:00', end: '2030-01-07T16:00', confidence: 'confirmed', maxBlock: 30 },
+    ],
+    tasks: [{ id: 't', assignmentId: 'a', estimateMin: 60 }],
+  })
+  const move = (start, end) => service.patch('alice', draft.id, {
+    version: 1, actions: [{ type: 'move', itemId: draft.items[0].id, start, end }],
+  })
+  await assert.rejects(move('2030-01-07T14:00'), { code: 'ITEM_TOO_LONG' })
+  await assert.rejects(move('2030-01-07T09:00', '2030-01-07T10:15'), { code: 'OVERBOOKED' })
+  const valid = await move('2030-01-07T14:00', '2030-01-07T14:30')
+  assert.equal(valid.version, 2)
+  assert.equal(valid.summary.unscheduledMinutes, 30)
+})
+
 test('同一任务连续拆块，尽量不留下小于最短块的尾数，也不挤占缓冲', () => {
   const slot = (start, end) => ({
     start: '2030-01-07T' + start, end: '2030-01-07T' + end, confidence: 'confirmed',

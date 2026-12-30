@@ -25,31 +25,38 @@ function syntheticHistory() {
   }))
 }
 
-const input = process.argv[2]
-  ? JSON.parse(readFileSync(process.argv[2], 'utf8'))
-  : syntheticHistory()
-if (!Array.isArray(input)) throw new Error('输入必须是 listCompletedTasks 返回的数组')
-const rows = [...input].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt))
+export function replay(input) {
+  if (!Array.isArray(input)) throw new Error('输入必须是 listCompletedTasks 返回的数组')
+  const rows = input.map((row, i) => {
+    const time = Date.parse(row?.completedAt)
+    if (!Number.isFinite(time)) throw new Error(`第 ${i + 1} 条记录的 completedAt 无效`)
+    return { ...row, time }
+  }).sort((a, b) => a.time - b.time || a.assignmentId.localeCompare(b.assignmentId) ||
+    a.taskId.localeCompare(b.taskId))
+  const all = { n: 0, ruleError: 0, personalizedError: 0 }
+  const eligible = { n: 0, ruleError: 0, personalizedError: 0 }
 
-const all = { n: 0, ruleError: 0, personalizedError: 0 }
-const eligible = { n: 0, ruleError: 0, personalizedError: 0 }
-
-for (let index = 0; index < rows.length; index += 1) {
-  const row = rows[index]
-  const prediction = personalizeEstimate(row.baseEstimateMin, row.course, rows.slice(0, index), {
-    currentTaskId: row.taskId,
-    currentAssignmentId: row.assignmentId,
-  })
-  const ruleError = Math.abs(row.baseEstimateMin - row.actualMinutes)
-  const personalizedError = Math.abs(prediction.estimateMin - row.actualMinutes)
-  all.n += 1
-  all.ruleError += ruleError
-  all.personalizedError += personalizedError
-  if (prediction.estimateSource === 'personalized' && prediction.sampleCount >= PERSONALIZED_ESTIMATE_CONFIG.minimumSamples) {
-    eligible.n += 1
-    eligible.ruleError += ruleError
-    eligible.personalizedError += personalizedError
+  const history = []
+  for (const row of rows) {
+    const prediction = personalizeEstimate(row.baseEstimateMin, row.course, history, {
+      currentTaskId: row.taskId,
+      currentAssignmentId: row.assignmentId,
+      // 只允许严格早于目标任务的样本，不能依赖执行脚本当天的系统时钟。
+      asOf: row.time - 1,
+    })
+    history.push(row)
+    const ruleError = Math.abs(row.baseEstimateMin - row.actualMinutes)
+    const personalizedError = Math.abs(prediction.estimateMin - row.actualMinutes)
+    all.n += 1
+    all.ruleError += ruleError
+    all.personalizedError += personalizedError
+    if (prediction.estimateSource === 'personalized' && prediction.sampleCount >= PERSONALIZED_ESTIMATE_CONFIG.minimumSamples) {
+      eligible.n += 1
+      eligible.ruleError += ruleError
+      eligible.personalizedError += personalizedError
+    }
   }
+  return { allTasks: report(all), personalizedEligibleTasks: report(eligible) }
 }
 
 function report(group) {
@@ -60,9 +67,11 @@ function report(group) {
   }
 }
 
-console.log(JSON.stringify({
-  source: process.argv[2] ? 'provided-history' : 'synthetic-demo-only',
-  evaluation: '按 completedAt 升序回放；每条只使用此前的历史；规则与个性化在同一批样本上比较',
-  allTasks: report(all),
-  personalizedEligibleTasks: report(eligible),
-}, null, 2))
+if (import.meta.main) {
+  const input = process.argv[2] ? JSON.parse(readFileSync(process.argv[2], 'utf8')) : syntheticHistory()
+  console.log(JSON.stringify({
+    source: process.argv[2] ? 'provided-history' : 'synthetic-demo-only',
+    evaluation: '按 completedAt 升序回放，每条只使用此前的历史，两种估时在同一批样本上比较',
+    ...replay(input),
+  }, null, 2))
+}

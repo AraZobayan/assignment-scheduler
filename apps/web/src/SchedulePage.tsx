@@ -855,6 +855,8 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh, now 
             onClose={() => setProgressFor(undefined)}
             onSaved={updated => {
               setProgress(updated)
+              // 完成或撤销完成会改变服务端的实时缺口和跨周可排量。
+              setVersion(v => v + 1)
               setNotice('学习进度已保存，后面的时间块也会使用最新累计结果。')
               setProgressFor(undefined)
             }}

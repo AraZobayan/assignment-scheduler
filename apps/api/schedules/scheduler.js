@@ -1023,5 +1023,15 @@ export function validatePlacement({ normalized, task, item, startMs, endMs, item
       risk: task.risk,
     })
   }
+  if (minutes > host.maxBlock) {
+    throw new ScheduleError('ITEM_TOO_LONG', `目标时段的单块上限为 ${host.maxBlock} 分钟`, 422, {
+      minutes, maxBlock: host.maxBlock,
+    })
+  }
+  const otherMinutes = items.reduce((sum, other) =>
+    other.id !== item.id && other.taskId === task.id ? sum + other.minutes : sum, 0)
+  if (minutes + otherMinutes > task.remainingMin) {
+    throw new ScheduleError('OVERBOOKED', '调整后超出任务剩余工时，请缩短时间块。', 409)
+  }
   return { slot: host, minutes }
 }

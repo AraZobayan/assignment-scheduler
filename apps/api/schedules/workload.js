@@ -1,4 +1,4 @@
-import { normalizeScheduleInput, parseInstant, weekBounds } from './scheduler.js'
+import { demandSourceOf, normalizeScheduleInput, parseInstant, weekBounds } from './scheduler.js'
 
 function completionKey(assignmentId, taskId) {
   return `${assignmentId}\u0000${taskId}`
@@ -47,6 +47,7 @@ export function weeklyWorkload({
   assignments,
   tasks,
   otherPlans,
+  currentActive = false,
   completedTasks = [],
   estimateGeneratedTasks,
 }) {
@@ -83,11 +84,15 @@ export function weeklyWorkload({
       booked.set(key, (booked.get(key) ?? 0) + item.minutes)
     }
   }
-  // 已生效的拆解优先，避免换一组任务编号后重复分配同一份作业。
-  for (const task of filtered.tasks) {
-    const group = previous.get(task?.assignmentId)
-    if (group?.has(task.id) && (task.demandVersion ?? 0) > (group.get(task.id).demandVersion ?? 0)) {
-      group.set(task.id, task)
+  // 草稿采纳建议也会递增版本，它不能覆盖其他周已确认的需求。
+  // 只有比较两个生效周时，才允许本周较新的需求覆盖其他周。
+  if (currentActive) {
+    for (const task of filtered.tasks) {
+      const group = previous.get(task.assignmentId)
+      const prior = group?.get(task.id)
+      if (prior && (task.demandVersion ?? 0) > (prior.demandVersion ?? 0)) {
+        group.set(task.id, task)
+      }
     }
   }
   const known = new Set(assignments.map(a => a.id))
@@ -128,6 +133,7 @@ export function sameWorkload(stored, latest) {
     return match?.assignmentId === t.assignmentId &&
       latestInitial === storedInitial &&
       match.remainingMin === t.remainingMin &&
+      demandSourceOf(match) === demandSourceOf(t) &&
       (match.demandVersion ?? 0) === (t.demandVersion ?? 0)
   })
 }

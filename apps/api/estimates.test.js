@@ -7,6 +7,7 @@ import {
 import { planTasksForAssignments } from './schedules/planner.js'
 import { MemoryScheduleRepository, ScheduleService } from './schedules/service.js'
 import { sameWorkload } from './schedules/workload.js'
+import { replay } from '../../eval/personalized-estimate-replay.mjs'
 
 const COURSE = '交互设计'
 const AS_OF = '2030-02-01T00:00:00.000Z'
@@ -818,6 +819,42 @@ test('连续采纳 140 → 145 → 150 后，排入量、缺口和下周需求�
   assert.equal(next.workload[0].minutes, 0)
 })
 
+test('跨周反馈优先于多次采纳估时的旧草稿，即使生效周只有缺口且需求版本较低', async () => {
+  const history = sampleHistory()
+  const { service, assignments, repository } = createService({
+    history, assignments: [newAssignment({ dueAt: '2030-01-25T21:00' })],
+  })
+  let draft = await service.generate('alice', {
+    week: WEEK, availability: AVAILABILITY, usePersonalized: true,
+  })
+  for (const day of [4, 5]) {
+    history.push({
+      assignmentId: 'old-' + day, taskId: 'old-' + day, course: COURSE,
+      baseEstimateMin: 100, actualMinutes: 160, completedAt: `2030-01-0${day}T11:00Z`,
+    })
+    draft = await service.patch('alice', draft.id, {
+      version: draft.version, replan: true, adoptEstimates: true,
+    })
+  }
+  assert.equal(draft.summary.scheduledMinutes, 150)
+  const other = await service.generate('alice', { week: '2030-01-14', availability: [] })
+  await service.accept('alice', other.id, { version: 1 })
+  const body = { version: 1, taskId: other.estimates[0].taskId, remainingMinutes: 90 }
+  const preview = await service.recover('alice', other.id, body)
+  await service.recover('alice', other.id, { ...body, preview }, true)
+  const view = await service.weekView('alice', WEEK, assignments)
+  assert.equal(view.stale, true)
+  assert.equal(view.workload[0].minutes, 90)
+  await assert.rejects(service.accept('alice', draft.id, { version: draft.version }),
+    { code: 'STALE_ASSIGNMENTS' })
+  assert.equal(repository.outbox.length, 2)
+  const synced = await service.patch('alice', draft.id, { version: draft.version, replan: true })
+  assert.equal(synced.summary.scheduledMinutes, 90)
+  assert.equal(repository.get(draft.id).input.tasks[0].demandSource, 'feedback')
+  await service.accept('alice', draft.id, { version: synced.version })
+  assert.equal((await service.weekView('alice', '2030-01-21', assignments)).workload[0].minutes, 0)
+})
+
 test('主动采纳时历史查询失败不写入草稿，恢复后能用原版本重试', async () => {
   const history = sampleHistory()
   let offline = false
@@ -910,4 +947,18 @@ test('sameWorkload：同时核对跨周扣减前的 initialMin、扣减后的 re
   assert.equal(sameWorkload(stored, latest({ initialMin: 140, remainingMin: 100 })), false)
   assert.equal(sameWorkload(stored, latest({ initialMin: 140, remainingMin: 60 })), false)
   assert.equal(sameWorkload(stored, latest({ demandVersion: 1 })), false)
+  assert.equal(sameWorkload(stored, latest({ demandSource: 'feedback' })), false)
+})
+
+test('估时回放以每条记录的完成时点为界，同一时刻的任务彼此不可见', () => {
+  const rows = [...sampleHistory(), ...sampleHistory().slice(0, 2).map((row, i) => ({
+    ...row, assignmentId: 'extra-' + i, taskId: 'extra-' + i,
+    completedAt: '2030-01-03T11:00:00.000Z',
+  }))]
+  assert.equal(replay(rows).personalizedEligibleTasks.sampleSize, 0)
+  rows[4].completedAt = '2030-01-03T11:00:00.001Z'
+  const result = replay(rows)
+  assert.equal(result.personalizedEligibleTasks.sampleSize, 1)
+  assert.deepEqual(replay(rows.reverse()), result)
+  assert.throws(() => replay([{ ...rows[0], completedAt: 'invalid' }]), /completedAt/)
 })

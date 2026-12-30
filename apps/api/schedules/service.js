@@ -468,7 +468,7 @@ export class ScheduleService {
     return keys.some(key => key.assignmentId === task.assignmentId && key.taskId === task.id)
   }
 
-  async workload(owner, week, now, assignments, tasks, tx, estimation = {}) {
+  async workload(owner, week, now, assignments, tasks, tx, options = {}) {
     if (tasks != null && !Array.isArray(tasks)) {
       throw new ScheduleError('VALIDATION_ERROR', 'tasks 必须是数组')
     }
@@ -477,7 +477,8 @@ export class ScheduleService {
     return weeklyWorkload({
       week, now, assignments, tasks, otherPlans,
       completedTasks,
-      estimateGeneratedTasks: estimation.estimateGeneratedTasks,
+      currentActive: options.currentActive,
+      estimateGeneratedTasks: options.estimateGeneratedTasks,
     })
   }
 
@@ -493,7 +494,7 @@ export class ScheduleService {
     }
     const workload = await this.workload(
       owner, week, now, assignments, record?.input.tasks, undefined,
-      estimateGeneratedTasks ? { estimateGeneratedTasks } : {},
+      { estimateGeneratedTasks, currentActive: record?.status === 'ACTIVE' },
     )
     // 其他周可能已经接手缺口。实时概览更新，已生效版本仍保留当时的完整决策记录。
     let currentGaps

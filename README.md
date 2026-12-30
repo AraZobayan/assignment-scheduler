@@ -225,7 +225,13 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 89 项测试，其中 86 项通过、3 项 PostgreSQL 集成测试按环境跳过（未配置 `TEST_DATABASE_URL` 时）。新增学习进度/重排测试位于 `apps/api/progress.test.js` 与 `apps/api/progress.http.test.js`，包含完成任务统一过滤、跨周旧预览失效、超出原估时的剩余工时、手工估时不进入历史样本等回归用例。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+2026 年 12 月 30 日在 Node.js 24.19.0 下运行 `npm test`，配置独立的 PostgreSQL 16 测试库后共 124 项全部通过。未配置 `TEST_DATABASE_URL` 时，3 项真实数据库并发测试会跳过。前端类型检查和构建均通过。
+
+- 运行 `node eval/schedule-benchmark.mjs` 可复现单周规模测试。每次输入 50 份合成作业的 300 个子任务，逐任务验证时间块与缺口合计。100 次调用的 P95 为 6.64 毫秒，仅计本机排期函数，耗时随硬件和负载变化。
+- 运行 `node eval/personalized-estimate-replay.mjs` 可查看 18 项合成任务的平均绝对误差。回放仅使用完成时间严格早于目标任务的记录。规则与个性化估时分别为 52.56 和 19.17 分钟，不能据此判断真实学生的收益。
+- 回归覆盖三周工时分配、多次采纳后旧草稿失效、手动调整超过目标时段单块上限和任务需求。其他周已有生效记录时，草稿不能仅凭较大的需求版本号覆盖已确认的反馈。
+
+若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试。
 
 PowerShell：
 
