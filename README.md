@@ -4,7 +4,7 @@
 
 ## 答辩演示
 
-安装依赖后在仓库根目录执行 `npm run demo`，打开 http://127.0.0.1:5180/ 。右上角「演示用例」可重新开始五个场景，日期自动取北京时间下周。演示使用独立 Cookie 和内存 PGlite，服务重启后清空。提醒由同一进程每 2 秒扫描一次，不依赖 Redis。用例 05 可通过 QQ SMTP 发送真实邮件。切换场景会移除当前演示邮箱绑定，请先选择用例再绑定。
+安装依赖后在仓库根目录执行 `npm run demo`，打开 http://127.0.0.1:5180/ 。右上角「演示用例」可重新开始六个场景，日期自动取北京时间下周。演示使用独立 Cookie 和内存 PGlite，服务重启后清空。提醒由同一进程每 2 秒扫描一次，不依赖 Redis。用例 05 可通过 QQ SMTP 发送真实邮件；用例 06 使用仅演示环境启用的模拟时钟，预置学习反馈与动态重排数据，不影响正式环境的严格时间校验。切换场景会移除当前演示邮箱绑定，请先选择用例再绑定。
 
 ### 个人中心与 QQ SMTP
 
@@ -26,7 +26,13 @@
 2. 填写从现在起还需 190 分钟。周五已有 100 分钟，预览只增加周六 13:30–15:00 的 90 分钟。先取消展示版本不变，再次预览并确认。对比 V1 和 V2，原 5 个时间块保留，已排工时从 500 增至 590 分钟。
 3. 再输入 190 分钟，已有安排足够，不能重复确认。若希望展示容量不足，可以改选截止更早的「首页原型」，查看缺口后取消。
 
-已生效计划采用增量重排。手填 1–480 分钟代表该任务从现在起的全部剩余工时。系统扣除各生效周同任务的未来分钟，进行中的块只扣尚未过去的整分钟。新增块遵守所选周的自习、课程、原有时间块、缓冲和截止约束。已有时间块不会因为估时变小而缩短。没有足够空位时可只更新缺口，之后调整自习时段再预览，或在截止前的其他周排入。实际耗时反馈的录入与统计表由组员 A 的进度模块提供；本仓库的组员 B 已接入个性化的只读历史估时，见下文和[实现与验收记录](docs/个性化估时-实现与验收.md)。
+已生效计划采用增量重排。手填 1–480 分钟代表该任务从现在起的全部剩余工时。系统扣除各生效周同任务的未来分钟，进行中的块只扣尚未过去的整分钟。新增块遵守所选周的自习、课程、原有时间块、缓冲和截止约束。已有时间块不会因为估时变小而缩短。没有足够空位时可只更新缺口，之后调整自习时段再预览，或在截止前的其他周排入。已接入实际耗时与剩余工时反馈，也接入了个性化的只读历史估时，见下文和[实现与验收记录](docs/个性化估时-实现与验收.md)。
+
+### 课堂演示 · 学习进度与动态重排
+
+1. 选择用例 06「学习进度与动态重排」。场景预置一项原估 100 分钟的任务：在模拟时间周日 08:50 生成并接受排期，周日 10:10 已投入 65 分钟、反馈还需 90 分钟；已有安排中未来可用 30 分钟（09:40–10:40 时间块尚未结束）。
+2. 周计划右侧「学习进度」显示累计实际 1小时5分、剩余 1小时30分。点击顶部「未完成重排」，选择任务并填写 90 分钟，点击「预览重排」：页面显示已有安排可用 30 分钟、需再排 60 分钟，并预览周日 11:00–12:00 的新增时间块。
+3. 点击「确认重排」生成 V2。原有时间块保持不变，新增 60 分钟全部排入；演示数据与服务端模拟时钟只在本演示用例中生效。
 
 ### 本机 Qwen3:8B 评测
 
@@ -53,7 +59,7 @@ npm run dev:api
 npm run dev:web
 ```
 
-打开 http://localhost:5173，在「我的课表」录入课程及自习时段，再到「作业导入」点击「填入示例 → 解析说明 → 确认入库」，前往周计划生成排期。默认使用 **同一个 PGlite 实例**保存数据，目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离。独立 Worker 需要下文的 PostgreSQL 配置。
+打开 http://localhost:5173，在「我的课表」录入课程及自习时段，再到「作业导入」点击「填入示例 → 解析说明 → 确认入库」，前往周计划生成并接受排期。周计划中可在已开始的时间块记录学习进度，并按剩余工时预览、确认重排。默认使用 **同一个 PGlite 实例**保存导入记录、排期、学习反馈和提醒设置，数据目录默认为 `.data/assignments`，可用 `DATA_DIR` 修改。开发身份由浏览器 HttpOnly 的 `scheduler_owner` Cookie 隔离。独立 Worker 需要下文的 PostgreSQL 配置。完整演示步骤见 [学习进度与重排使用指南](docs/学习进度与重排使用指南.md)。
 
 ### 完整提醒链路（PostgreSQL 16 + Redis 7 + Worker）
 
@@ -108,22 +114,40 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/estimates?week=YYYY-MM-DD` | 仅返回已确认且本次可新排的规则任务建议 `{week, minimumSampleCount, historyUnavailable, usePersonalized, changed, estimates[]}`。每条建议含 `taskId, assignmentId, title, course, baseEstimateMin, estimateMin, sampleCount, factor, estimateSource, estimateBasis, fallbackReason`；不返回原始学习明细。历史查询失败时返回 200 和规则回退值，`historyUnavailable: true`。 |
+| `GET /api/estimates?week=YYYY-MM-DD` | 仅返回已确认且本次可新排的规则任务建议 `{week, minimumSampleCount, historyUnavailable, usePersonalized, changed, estimates[]}`。每条建议含 `taskId, assignmentId, title, course, baseEstimateMin, estimateMin, sampleCount, factor, medianRatio, estimateSource, estimateBasis, fallbackReason`；`medianRatio` 是原始中位比，`factor` 是夹紧到上下限后的实际系数。不返回原始学习明细。历史查询失败时返回 200 和规则回退值，`historyUnavailable: true`。 |
 | `GET /api/schedules?week=YYYY-MM-DD` | 返回周计划、已确认作业、跨周工时 `workload`、草稿失效标志和生效计划实时缺口 `currentGaps`。 |
 | `POST /api/schedules` | 传入 `week, availability, blocked, preferences, tasks`，可选 `usePersonalized`（默认 `false`）。服务器读取当前时间、已确认作业与课表，忽略请求中的 `now, assignments, fixedItems, lockedItems`，也不采用客户端传入的 `factor, sampleCount, baseEstimateMin, estimateSource, estimateBasis, history`。同一用户同一周重复生成返回 409 `SCHEDULE_EXISTS`。开启时只对本次自动生成的规则任务按当前 owner 的历史批量读取一次并重算；无足够样本或历史失败回退规则。 |
 | `GET /api/schedules/:id?version=N` | 读取当前或指定历史版本。`decisions` 解释时间块容量和约束，`comparison` 对比上一版。其他用户读到 404。 |
-| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?}`，每次成功产生新版本。条件更新只允许写入仍为 DRAFT 且版本等于读取版本的记录，冲突返回 409。移动时间块会自动锁定，重排保留锁定块。 |
+| `PATCH /api/schedules/:id` | 传入 `{version, actions?, replan?, adoptEstimates?}`，每次成功产生新版本。条件更新只允许写入仍为 DRAFT 且版本等于读取版本的记录，冲突返回 409。移动时间块会自动锁定，重排保留锁定块；普通全周重排保持估时快照，只有 `{replan:true, adoptEstimates:true}` 才从规则基准采纳最新建议并保留反馈需求。 |
 | `POST /api/schedules/:id/accept` | 只传入 `{version}`。同一有效版本并发接受时恰好一个请求成功，其余返回 409。重复接受返回 `SCHEDULE_ALREADY_ACCEPTED`，并发修改返回 `VERSION_CONFLICT`，作业或跨周工时变化返回 `STALE_ASSIGNMENTS`。 |
 | `POST /api/schedules/:id/supplement` | 传入 `{version}`，预览新增作业在空余容量中的安排和缺口，预览不写库。 |
 | `POST /api/schedules/:id/supplement/accept` | 传入 `{version, preview}`，服务端重新计算。结果变化时返回 409，确认成功生成新的 ACTIVE 版本。 |
 
 首次接受和补排确认都在数据库事务中按用户锁定课表记录，重新检查作业范围、其他周已排工时与课表版本。每个生效版本只写一条 `schedule.accepted` Outbox 事件。PATCH 使用乐观锁，旧编辑无法覆盖已生效的计划。
 
-历史个性化估时的规则集中在 `apps/api/schedules/estimates.js` 的 `PERSONALIZED_ESTIMATE_CONFIG`：首版取本人同课程最近 10 个不同已完成任务，有效样本至少 3 条；`actualMinutes / baseEstimateMin` 取中位数并限制在 0.75–1.75，乘规则基准后就近取整到 5 分钟，单项限制 15–480 分钟。**这些是首版可调参数，不是实测最佳值。** 预览、首次生成、草稿全周重排的新增作业、生效后补排的新作业共用 `personalizeEstimate(baseEstimateMin, course, history)` 与新任务回调；手工提供任务、跨周已有拆解、锁定块和未完成重排沿用原快照，不再次乘系数。重排/恢复维护的 `initialMin` 与 `demandVersion` 不由估时逻辑覆盖。A 尚未合入 `apps/api/progress/history.js` 时，服务尝试发现其 `listCompletedTasks(db, owner)`；测试和本地验收注入同形状替身，不向正式数据库写演示完成记录。快照保存 `baseEstimateMin, estimateMin, sampleCount, factor, estimateSource, estimateBasis, fallbackReason`；草稿启用了个性化时，接受前前端拉取 `GET /api/estimates` 的最新建议并展示变化，服务端不会静默改写已生成快照。
+历史个性化估时的规则集中在 `apps/api/schedules/estimates.js` 的 `PERSONALIZED_ESTIMATE_CONFIG`：首版取本人同课程最近 10 个不同已完成任务，有效样本至少 3 条；样本先剔除缺失完成时间、时间非法或晚于统计时点的记录，再按任务去重、取最近 10 条并判断是否满 3 条；`actualMinutes / baseEstimateMin` 取中位数并限制在 0.75–1.75，乘规则基准后就近取整到 5 分钟，单项限制 15–480 分钟。说明区分原始中位比和实际采用系数（例如中位比 3.00 时按上限采用 1.75）。**这些是首版可调参数，不是实测最佳值。** 预览、首次生成、草稿全周重排的新增作业、生效后补排的新作业共用 `personalizeEstimate(baseEstimateMin, course, history)` 与新任务回调；手工提供任务、跨周已有拆解、锁定块和未完成重排沿用原快照，不再次乘系数。`listCompletedTaskKeys` 用于排除所有已完成任务，`listCompletedTasks` 只给估时模块提供有效样本；手工估时任务完成后也不再排期，但不会进入历史。重排/恢复维护的 `initialMin` 与 `demandVersion` 不由估时逻辑静默覆盖，反馈确认的需求在主动采纳时也原样保留。快照保存 `baseEstimateMin, estimateMin, sampleCount, factor, medianRatio, estimateSource, estimateBasis, fallbackReason`；草稿启用了个性化时，接受前前端拉取 `GET /api/estimates` 的最新建议并展示变化，默认保留原快照（例如 140），学生也可明确选择「按最新建议重新预览」（例如 145）：`PATCH /api/schedules/:id` 传 `{version, replan: true, adoptEstimates: true}` 会从原始规则基准重算，并保留锁定块和反馈需求，普通重排仍不改快照。
 
-未完成重排调用 `POST /api/schedules/:id/recover`，提交 `{version, taskId, remainingMinutes}` 获取预览。确认时向 `POST /api/schedules/:id/recover/accept` 提交相同参数及完整的 `preview`。服务端重算结果，校验计划、课表和跨周需求版本。预览不写入，确认成功后才递增生效版本并写入提醒事件。遇到 409 时先刷新再预览。
+未完成重排调用 `POST /api/schedules/:id/recover`，提交 `{version, progressVersion, taskId, remainingMinutes}` 获取预览。预览同时返回任务级 `taskProgressVersion`，用于覆盖同一任务在其他周次的反馈变化。确认时向 `POST /api/schedules/:id/recover/accept` 提交相同参数及完整的 `preview`。服务端重算结果，并在事务内校验计划、课表、跨周需求版本、周级与任务级学习进度版本及任务完成状态；完成后生成新版本并保留历史。预览不写入，确认成功后才递增生效版本并写入提醒事件。遇到 409 时先刷新再预览。
 
 允许提前安排未来到期的作业。排期器从最新确认的任务总需求中扣除其他已生效周的时间块，草稿不占用工时。工时排入比例只衡量计划覆盖度，不能据此判断学生是否完成。一个长时段允许连续拆块，所有块共用同一份时段容量，默认单块 15–120 分钟，时段保留 20% 缓冲。若没有可用容量，可以只启用截止提醒。
+
+### 学习进度与按剩余工时重排（本次新增）
+
+在「周计划」页面按北京时间周查看课表生成的周计划；生成草稿后点击「接受计划」生效。**只有 ACTIVE 排期能记录学习反馈**，草稿和未开始的时间块都不能提交。点击已开始的时间块可「记录进度」；已反馈且未完成的任务会在右侧「学习进度」出现「预览重排」，也可使用页面顶部的「未完成重排」。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/schedules/:id/progress` | 返回当前周时间块的反馈、任务跨周汇总和 `scheduleVersion / progressVersion`。 |
+| `PUT /api/schedules/:id/items/:itemId/progress` | 传入 `{scheduleVersion, revision, actualMinutes, remainingMinutes, status, confirmCompleted?}`。`status` 为 `partial / done / skipped`，`actualMinutes` 为 0–1440 的整数，`remainingMinutes` 为 0–480；已完成剩余必须为 0，本次未做实际必须为 0。首次 `revision=0`，修改旧反馈时递增；同内容重提不会重复计入，旧版本返回 409。`confirmCompleted: true` 用于确认修改已完成任务。为了兼容，请求体中即使携带 `now` 也会被忽略，是否已开始完全由服务器时钟决定。 |
+| `POST /api/schedules/:id/recover` | 传入 `{version, progressVersion, taskId, remainingMinutes}`。只读预览：保留已有时间块并扣除未来已排时间，只为缺少的剩余工时追加时间块；不修改排期。预览携带周级 `progressVersion` 和任务级 `taskProgressVersion`；学习进度已变化时返回 409 `PROGRESS_CONFLICT`，已完成任务返回 409 `TASK_COMPLETED`。 |
+| `POST /api/schedules/:id/recover/accept` | 传入相同参数和完整的 `preview` 确认重排；确认事务中会校验计划版本、周级与任务级学习进度版本及任务完成状态。同一任务任一 ACTIVE 周次修改反馈后，旧预览都会返回 409 `PROGRESS_CONFLICT`。成功后生成新版本并保留原排期历史。 |
+
+- 每个时间块的 `actualMinutes` 填“这个块累计投入了多少”，不是“本次新增多少”；再次保存会覆盖该块旧反馈。修改已完成任务、或重排已完成任务时必须由前端显式确认。
+- **剩余工时**是“从现在起完成整个任务还需要投入的总分钟数”，包含已排在未来的时间块，不能简单用“计划时长 − 累计实际”推算。任务跨周汇总时，累计实际取所有 ACTIVE 排期的有效反馈之和，剩余工时和状态取“时间块结束时间最晚”的一条反馈；之后补改较早周的记录只增加累计实际，不会覆盖较晚周次的剩余工时。
+- `apps/api/progress/history.js` 拆分两种用途：
+  - `listCompletedTaskKeys(db, owner)` 返回所有最近有效状态为“已完成”的任务键，供排期过滤使用。`weeklyWorkload` 在生成、周查询、部分/全量重排、接受和补排中统一过滤这些任务；即使手动估时任务也会停止出现在后续排期。
+  - `listCompletedTasks(db, owner)` 只供个性化估时历史样本使用，要求规则基线和实际投入大于 0。手工估时即使提交 `baseEstimateMin` 也不会被当作规则基线。
+- 与组员 B 的接口字段保持为 `{assignmentId, taskId, course, title, baseEstimateMin, actualMinutes, completedAt}`。完整浏览器验收步骤见 [学习进度与重排使用指南](docs/学习进度与重排使用指南.md)。
 
 ### 提醒规则、投递与恢复（UC-07、UC-08、UC-13）
 
@@ -192,7 +216,7 @@ Worker 未设置 `DATABASE_URL` 会直接退出并提示，不会自行打开一
 
 Webhook 请求体为 `{type:"reminder.delivery", channel, attempt, idempotencyKey, reminder}`，其中 `reminder` 只含白名单字段 `id, kind, assignmentId, taskId, itemId, course, title, referenceAt, triggerAt, leadMinutes`。**不会发送 `owner`、`scheduler_owner` Cookie 值、排期 ID 或其他内部投递状态**。`Idempotency-Key` 请求头为 `reminderId:channel`；返回任意 2xx 视为通道接受，408/429/5xx 可重试，其余 4xx 视为该通道永久失败并转下一通道。
 
-Web 提供作业导入、周计划、我的课表和提醒中心。提醒中心可设置提前量、通道与免打扰，查看待提醒、已读、未读、静音和失败记录。已经发出的请求可以正常完成。如果投递期间关闭提醒或更换提前量，失败后只保留日志并停用旧实例。每次选择备用通道前，Worker 按设置、提醒的顺序加行锁，读取最新规则并在事务结束后调用网关。
+Web 提供作业导入、周计划、我的课表、提醒中心，以及周计划中的学习进度记录和按剩余工时重排。提醒中心可设置提前量、通道与免打扰，查看待提醒、已读、未读、静音和失败记录。已经发出的请求可以正常完成。如果投递期间关闭提醒或更换提前量，失败后只保留日志并停用旧实例。每次选择备用通道前，Worker 按设置、提醒的顺序加行锁，读取最新规则并在事务结束后调用网关。
 
 ## 验证
 
@@ -201,7 +225,7 @@ npm test
 npm run build
 ```
 
-默认 `npm test` 使用内存 PGlite，共 57 项通过、3 项 PostgreSQL 集成测试按环境跳过。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
+默认 `npm test` 使用内存 PGlite，共 89 项测试，其中 86 项通过、3 项 PostgreSQL 集成测试按环境跳过（未配置 `TEST_DATABASE_URL` 时）。新增学习进度/重排测试位于 `apps/api/progress.test.js` 与 `apps/api/progress.http.test.js`，包含完成任务统一过滤、跨周旧预览失效、超出原估时的剩余工时、手工估时不进入历史样本等回归用例。若 Docker Compose 已启动，可用真实 PostgreSQL 16 再跑并发测试：
 
 PowerShell：
 
@@ -236,7 +260,11 @@ TEST_DATABASE_URL='postgresql://scheduler:local-dev-only@127.0.0.1:5432/schedule
 - 未到数据库 `next_attempt_at` 的旧队列任务不调用通道；旧 `exponential 1s` 任务在真实 BullMQ 中被精确延期到数据库时间；
 - 纽约 2027-03-14 春季前拨与 2027-11-07 秋季回拨的免打扰结束时刻按 IANA 时区计算正确；
 - 可重试失败先重试再降级；全通道失败保持 `FAILED`；Redis 数据丢失后从数据库恢复；
-- 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调。
+- 导入 → 排期 → 接受 → Worker → 应用内兜底的真实 HTTP/PostgreSQL/Redis 联调；
+- 学习反馈累计投入、重复提交不重复计数、修改旧记录、输入校验和未开始时间块拒绝；
+- 跨周汇总：累计实际相加，剩余工时/完成状态取结束时间最晚的记录，后补修改旧周不覆盖后续结果；
+- 按剩余工时重排：扣除未来已排时间只追加差额，保留未来锁定块，预览不改排期，版本/进度冲突返回 409；
+- 已完成任务不再次进入后续排期，且 `listCompletedTasks` 每个任务只返回一行、排除未完成/无规则基线/实际为 0 的任务。
 
 ## 架构与资料
 

@@ -28,9 +28,25 @@ function positiveNumber(value) {
 
 function completedAtMs(row) {
   const raw = row?.completedAt ?? row?.completed_at
-  if (raw == null || raw === '') return Number.NEGATIVE_INFINITY
-  const ms = Date.parse(raw)
-  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY
+  if (raw instanceof Date) {
+    const ms = raw.getTime()
+    return Number.isFinite(ms) ? ms : null
+  }
+  if (raw == null || raw === '' || (typeof raw !== 'string' && typeof raw !== 'number')) return null
+  const ms = typeof raw === 'number' ? raw : Date.parse(raw)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function statisticsTimeMs(options) {
+  const raw = options?.asOf ?? options?.nowMs ?? options?.now
+  const parsed = raw instanceof Date
+    ? raw.getTime()
+    : typeof raw === 'number'
+      ? raw
+      : raw == null || raw === ''
+        ? Date.now()
+        : Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : Date.now()
 }
 
 function historyOwner(row) {
@@ -80,6 +96,7 @@ function ruleResult(baseEstimateMin, course, sampleCount, reason) {
     estimateMin: baseEstimateMin,
     sampleCount,
     factor: 1,
+    medianRatio: null,
     estimateSource: 'rules',
     estimateBasis,
     fallbackReason: reason,
@@ -95,10 +112,11 @@ function ruleResult(baseEstimateMin, course, sampleCount, reason) {
  * @param {string} course 当前任务的课程名（比较前会去掉首尾空格）
  * @param {Array<object>} history 已完成任务行，形状见 docs/组员A-实际耗时与剩余工时反馈.md
  * @param {object|string} [context] 可选的当前任务/身份上下文：
- *   { currentTaskId, currentAssignmentId, ownerId }。不传时认为 history 已按本人过滤。
+ *   { currentTaskId, currentAssignmentId, ownerId, asOf }。不传时认为 history 已按本人过滤。
+ *   asOf 是“统计时点”；晚于该时点的记录不是已完成的真实历史，必须在去重前剔除。
  *   context 也可以是一个 currentTaskId 字符串，便于纯函数单独测试。
  * @returns {{baseEstimateMin:number,estimateMin:number,sampleCount:number,factor:number,
- *   estimateSource:'rules'|'personalized',estimateBasis:string,
+ *   medianRatio:number|null,estimateSource:'rules'|'personalized',estimateBasis:string,
  *   fallbackReason:string|null,minimumSampleCount:number}}
  */
 export function personalizeEstimate(baseEstimateMin, course, history, context = {}) {
@@ -113,6 +131,7 @@ export function personalizeEstimate(baseEstimateMin, course, history, context = 
   const currentAssignmentId = options.currentAssignmentId ?? options.assignmentId
   const ownerId = options.ownerId ?? options.owner ?? options.userId
   const rows = Array.isArray(history) ? history : []
+  const asOfMs = statisticsTimeMs(options)
 
   const candidates = []
   for (let index = 0; index < rows.length; index += 1) {
@@ -131,6 +150,10 @@ export function personalizeEstimate(baseEstimateMin, course, history, context = 
     const sampleBase = positiveNumber(row.baseEstimateMin)
     const actual = positiveNumber(row.actualMinutes)
     if (sampleBase == null || actual == null) continue
+    // 先剔除缺失/非法完成时间以及晚于统计时点的记录，再做去重和最近 10 条。
+    // 否则一条“未来完成”或没有完成时间的脏记录可能挤掉同任务的有效样本。
+    const completedMs = completedAtMs(row)
+    if (completedMs == null || completedMs > asOfMs) continue
 
     const taskId = trimText(row.taskId)
     const assignmentId = trimText(row.assignmentId)
@@ -138,7 +161,7 @@ export function personalizeEstimate(baseEstimateMin, course, history, context = 
     if (!identity) continue
     candidates.push({
       identity,
-      completedMs: completedAtMs(row),
+      completedMs,
       index,
       ratio: actual / sampleBase,
     })
@@ -172,16 +195,31 @@ export function personalizeEstimate(baseEstimateMin, course, history, context = 
   const factor = Math.min(config.maxFactor, Math.max(config.minFactor, median))
   const scaled = Math.round(((base * factor) / config.roundToMinutes) + 1e-12) * config.roundToMinutes
   const estimateMin = Math.min(config.maxTaskMinutes, Math.max(config.minTaskMinutes, scaled))
+  const ratioText = median.toFixed(2)
+  const factorText = factor.toFixed(2)
+  // 说明里必须区分历史原始中位比和夹紧后的实际系数：中位比 3.00 时不是
+  // “按 3.00 采用”，而是“按上限采用 1.75”。无夹紧时保持原说明风格。
+  let estimateBasis
+  if (median > config.maxFactor) {
+    estimateBasis = `${normalizedCourse} · 近 ${valid.length} 次用时中位比 ${ratioText}，` +
+      `按上限采用 ${factorText}，${base} 分钟调整为 ${estimateMin} 分钟`
+  } else if (median < config.minFactor) {
+    estimateBasis = `${normalizedCourse} · 近 ${valid.length} 次用时中位比 ${ratioText}，` +
+      `按下限采用 ${factorText}，${base} 分钟调整为 ${estimateMin} 分钟`
+  } else {
+    estimateBasis =
+      `${normalizedCourse} · 近 ${valid.length} 次用时中位比 ${ratioText}` +
+      ` · 规则 ${base} 分钟 → 采用 ${estimateMin} 分钟`
+  }
 
   return {
     baseEstimateMin: base,
     estimateMin,
     sampleCount: valid.length,
     factor,
+    medianRatio: median,
     estimateSource: 'personalized',
-    estimateBasis:
-      `${normalizedCourse} · 近 ${valid.length} 次用时中位比 ${factor.toFixed(2)}` +
-      ` · 规则 ${base} 分钟 → 采用 ${estimateMin} 分钟`,
+    estimateBasis,
     fallbackReason: null,
     reason: null,
     minimumSampleCount: config.minimumSamples,

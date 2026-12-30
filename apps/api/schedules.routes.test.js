@@ -45,10 +45,12 @@ function createHarness() {
           return this
         },
       }
-      await route.handler({ body, headers, params, query }, reply)
+      const returned = await route.handler({ body, headers, params, query }, reply)
       return {
         statusCode: reply.statusCode,
-        body: reply.payload,
+        // Fastify 允许处理器直接 return 对象（如 GET /api/schedules 的周视图）；
+        // 轻量替身也照此把未 send 的返回值当作响应体。
+        body: reply.payload === undefined ? returned : reply.payload,
         json() {
           return this.body
         },
@@ -360,4 +362,99 @@ test('路由：历史查询失败时仍可预览并用规则值生成排期', as
   assert.ok(created.body.estimates.every(item => item.estimateSource === 'rules'))
   assert.ok(created.body.estimates.every(item => item.fallbackReason === 'history_unavailable'))
   assert.ok(created.body.estimates.every(item => item.estimateMin === item.baseEstimateMin))
+})
+
+test('路由回归：跨三周漏排——跨周扣减前总需求不同的旧草稿必须失效并在重排后由第三周接手', async t => {
+  const { app, invoke } = createHarness()
+  t.after(() => app.close())
+  const assignment = {
+    id: 'a-cross-week', course: '交互设计', title: '跨周课程设计', dueAt: '2027-02-27T23:59:00',
+    deliverable: '原型', constraints: '', status: 'confirmed',
+  }
+  const history = [120, 150, 140].map((actualMinutes, index) => ({
+    assignmentId: `cross-old-${index}`, taskId: `cross-old-task-${index}`, course: '交互设计',
+    baseEstimateMin: 100, actualMinutes, completedAt: `2027-02-0${index + 1}T11:00:00.000Z`,
+  }))
+  await scheduleRoutes(app, {
+    now: () => new Date('2027-02-08T00:00:00.000Z'),
+    listAssignments: async () => [assignment],
+    listCompletedTasks: async () => history,
+  })
+  const headers = { cookie: 'sid=grace' }
+  const preferences = { bufferRatio: 0, minChunk: 15, maxChunk: 120 }
+
+  const first = await invoke('POST', '/api/schedules', {
+    headers,
+    body: {
+      week: '2027-02-08',
+      availability: [{ start: '2027-02-08T09:00', end: '2027-02-08T10:00', confidence: 'confirmed' }],
+      preferences,
+    },
+  })
+  assert.equal(first.statusCode, 201, JSON.stringify(first.body))
+  assert.equal(first.body.estimates[0].estimateMin, 100)
+  assert.equal(first.body.estimates[0].baseEstimateMin, 100)
+  assert.equal(first.body.summary.scheduledMinutes, 60)
+  assert.equal(first.body.summary.unscheduledMinutes, 40)
+
+  const second = await invoke('POST', '/api/schedules', {
+    headers,
+    body: {
+      week: '2027-02-15',
+      usePersonalized: true,
+      availability: [{ start: '2027-02-15T09:00', end: '2027-02-15T09:40', confidence: 'confirmed' }],
+      preferences,
+    },
+  })
+  assert.equal(second.statusCode, 201, JSON.stringify(second.body))
+  assert.equal(second.body.estimates[0].estimateMin, 140)
+  assert.equal(second.body.estimates[0].baseEstimateMin, 100)
+  assert.equal(second.body.estimates[0].estimateSource, 'personalized')
+  assert.equal(second.body.summary.scheduledMinutes, 40)
+  assert.equal(second.body.summary.unscheduledMinutes, 100)
+
+  const acceptedSecond = await invoke('POST', `/api/schedules/${second.body.id}/accept`, {
+    headers, body: { version: second.body.version },
+  })
+  assert.equal(acceptedSecond.statusCode, 200, JSON.stringify(acceptedSecond.body))
+
+  // 两份草稿的本周 remainingMin 恰好都是 100，但扣减前的 initialMin 是 100 vs 140。
+  const view = await invoke('GET', '/api/schedules?week=2027-02-08', { headers })
+  assert.equal(view.statusCode, 200, JSON.stringify(view.body))
+  assert.equal(view.body.stale, true)
+  const staleAccept = await invoke('POST', `/api/schedules/${first.body.id}/accept`, {
+    headers, body: { version: first.body.version },
+  })
+  assert.equal(staleAccept.statusCode, 409, JSON.stringify(staleAccept.body))
+  assert.equal(staleAccept.body.code, 'STALE_ASSIGNMENTS')
+
+  // 普通全周重排会继承已生效的 140 分钟快照，不再使用旧周的 100 分钟草稿。
+  const replanned = await invoke('PATCH', `/api/schedules/${first.body.id}`, {
+    headers, body: { version: first.body.version, replan: true },
+  })
+  assert.equal(replanned.statusCode, 200, JSON.stringify(replanned.body))
+  assert.equal(replanned.body.estimates[0].estimateMin, 140)
+  assert.equal(replanned.body.estimates[0].baseEstimateMin, 100)
+  assert.equal(replanned.body.estimates[0].sampleCount, 3)
+  assert.equal(replanned.body.summary.scheduledMinutes, 60)
+  assert.equal(replanned.body.summary.unscheduledMinutes, 40)
+  const acceptedFirst = await invoke('POST', `/api/schedules/${first.body.id}/accept`, {
+    headers, body: { version: replanned.body.version },
+  })
+  assert.equal(acceptedFirst.statusCode, 200, JSON.stringify(acceptedFirst.body))
+
+  // 第一周 60 + 第二周 40 后，第三周必须还能接手剩余的 40 分钟。
+  const third = await invoke('POST', '/api/schedules', {
+    headers,
+    body: {
+      week: '2027-02-22',
+      availability: [{ start: '2027-02-22T09:00', end: '2027-02-22T09:40', confidence: 'confirmed' }],
+      preferences,
+    },
+  })
+  assert.equal(third.statusCode, 201, JSON.stringify(third.body))
+  assert.equal(third.body.estimates[0].estimateMin, 140)
+  assert.equal(third.body.summary.scheduledMinutes, 40)
+  assert.equal(third.body.summary.unscheduledMinutes, 0)
+  assert.equal(third.body.items.reduce((sum, item) => sum + item.minutes, 0), 40)
 })

@@ -6,8 +6,10 @@ import {
 } from './schedules/estimates.js'
 import { planTasksForAssignments } from './schedules/planner.js'
 import { MemoryScheduleRepository, ScheduleService } from './schedules/service.js'
+import { sameWorkload } from './schedules/workload.js'
 
 const COURSE = '交互设计'
+const AS_OF = '2030-02-01T00:00:00.000Z'
 const WEEK = '2030-01-07'
 const NOW = '2030-01-07T00:00:00.000Z'
 const AVAILABILITY = [{ start: '2030-01-07T09:00', end: '2030-01-07T18:00', confidence: 'confirmed' }]
@@ -53,7 +55,7 @@ function createService({
 }
 
 test('personalizeEstimate：同课程三次样本得 1.40 中位比并四舍五入到 5 分钟', () => {
-  const result = personalizeEstimate(100, `  ${COURSE}  `, sampleHistory())
+  const result = personalizeEstimate(100, `  ${COURSE}  `, sampleHistory(), { asOf: AS_OF })
   assert.equal(result.baseEstimateMin, 100)
   assert.equal(result.estimateMin, 140)
   assert.equal(result.sampleCount, 3)
@@ -105,7 +107,7 @@ test('personalizeEstimate：其他课程、他人、手工、未完成和缺失/
       actualMinutes: 100, completedAt: '2030-02-09T11:00:00.000Z',
     },
   ]
-  const result = personalizeEstimate(100, COURSE, rows, { ownerId: 'alice' })
+  const result = personalizeEstimate(100, COURSE, rows, { ownerId: 'alice', asOf: AS_OF })
   assert.equal(result.estimateMin, 140)
   assert.equal(result.sampleCount, 3)
   assert.equal(result.factor, 1.4)
@@ -114,7 +116,7 @@ test('personalizeEstimate：其他课程、他人、手工、未完成和缺失/
 
 test('personalizeEstimate：0/2 条回退规则并注明样本不足，3 条才提供建议', () => {
   const all = sampleHistory()
-  const empty = personalizeEstimate(100, COURSE, [])
+  const empty = personalizeEstimate(100, COURSE, [], { asOf: AS_OF })
   assert.equal(empty.estimateMin, 100)
   assert.equal(empty.sampleCount, 0)
   assert.equal(empty.factor, 1)
@@ -122,7 +124,7 @@ test('personalizeEstimate：0/2 条回退规则并注明样本不足，3 条才�
   assert.equal(empty.fallbackReason, 'insufficient_samples')
   assert.match(empty.estimateBasis, /已有 0 条完成记录，满 3 条后提供建议/)
 
-  const two = personalizeEstimate(100, COURSE, all.slice(0, 2))
+  const two = personalizeEstimate(100, COURSE, all.slice(0, 2), { asOf: AS_OF })
   assert.equal(two.estimateMin, 100)
   assert.equal(two.sampleCount, 2)
   assert.equal(two.factor, 1)
@@ -134,7 +136,7 @@ test('personalizeEstimate：0/2 条回退规则并注明样本不足，3 条才�
     ...all[2],
     taskId: 'another-task',
     actualMinutes: 140,
-  }])
+  }], { asOf: AS_OF })
   assert.equal(three.estimateMin, 140)
   assert.equal(three.sampleCount, 3)
   assert.equal(three.estimateSource, 'personalized')
@@ -146,13 +148,13 @@ test('personalizeEstimate：偶数样本取中间两项平均，并就近取整�
     assignmentId: `a-${index}`, taskId: `t-${index}`, course: COURSE,
     baseEstimateMin: 100, actualMinutes, completedAt: `2030-01-0${index + 1}T11:00:00.000Z`,
   }))
-  const even = personalizeEstimate(100, COURSE, history)
+  const even = personalizeEstimate(100, COURSE, history, { asOf: AS_OF })
   assert.equal(even.sampleCount, 4)
   assert.equal(even.factor, 1.35)
   assert.equal(even.estimateMin, 135)
 
   // 101 × 1.4 = 141.4，就近取整到 140；不是按整数分钟原样返回。
-  const rounded = personalizeEstimate(101, COURSE, sampleHistory())
+  const rounded = personalizeEstimate(101, COURSE, sampleHistory(), { asOf: AS_OF })
   assert.equal(rounded.factor, 1.4)
   assert.equal(rounded.estimateMin, 140)
 })
@@ -166,14 +168,14 @@ test('personalizeEstimate：极端耗时夹在 0.75–1.75，单项限制 15–4
     assignmentId: `high-a-${index}`, taskId: `high-t-${index}`, course: COURSE,
     baseEstimateMin: 100, actualMinutes: 1000, completedAt: `2030-01-0${index + 1}T11:00:00.000Z`,
   }))
-  const lowResult = personalizeEstimate(100, COURSE, low)
+  const lowResult = personalizeEstimate(100, COURSE, low, { asOf: AS_OF })
   assert.equal(lowResult.factor, 0.75)
   assert.equal(lowResult.estimateMin, 75)
-  const highResult = personalizeEstimate(100, COURSE, high)
+  const highResult = personalizeEstimate(100, COURSE, high, { asOf: AS_OF })
   assert.equal(highResult.factor, 1.75)
   assert.equal(highResult.estimateMin, 175)
-  assert.equal(personalizeEstimate(15, COURSE, low).estimateMin, 15)
-  assert.equal(personalizeEstimate(480, COURSE, high).estimateMin, 480)
+  assert.equal(personalizeEstimate(15, COURSE, low, { asOf: AS_OF }).estimateMin, 15)
+  assert.equal(personalizeEstimate(480, COURSE, high, { asOf: AS_OF }).estimateMin, 480)
 })
 
 test('personalizeEstimate：重复任务只取最近一次有效完成，当前任务/作业和异常记录会过滤', () => {
@@ -221,6 +223,7 @@ test('personalizeEstimate：重复任务只取最近一次有效完成，当前�
     ownerId: 'alice',
     currentTaskId: 'current-task',
     currentAssignmentId: 'current-assignment',
+    asOf: AS_OF,
   })
   assert.equal(result.sampleCount, 3)
   assert.equal(result.factor, 1.4)
@@ -243,7 +246,7 @@ test('personalizeEstimate：只取最近 10 个不同任务，较旧记录不参
       completedAt: `2029-12-${String(20 - index).padStart(2, '0')}T11:00:00.000Z`,
     })
   }
-  const result = personalizeEstimate(100, COURSE, history)
+  const result = personalizeEstimate(100, COURSE, history, { asOf: AS_OF })
   assert.equal(result.sampleCount, PERSONALIZED_ESTIMATE_CONFIG.recentTaskLimit)
   assert.equal(result.factor, 1.5)
   assert.equal(result.estimateMin, 150)
@@ -295,11 +298,11 @@ test('服务端：默认关闭使用规则；客户端伪造的系数、样本�
   assert.equal(draft.usePersonalized, false)
   assert.equal(draft.estimates.length, 1)
   assert.equal(draft.estimates[0].estimateMin, 60)
-  assert.equal(draft.estimates[0].baseEstimateMin, 60)
+  assert.equal(draft.estimates[0].baseEstimateMin, null)
   assert.equal(draft.estimates[0].sampleCount, 0)
   assert.equal(draft.estimates[0].factor, 1)
   assert.equal(draft.estimates[0].estimateSource, 'provided')
-  assert.equal(draft.estimates[0].estimateBasis, '调用方提供估时')
+  assert.equal(draft.estimates[0].estimateBasis, '手工估时')
   assert.equal(draft.estimates[0].fallbackReason, null)
 
   const second = createService({ listCompletedTasks: null })
@@ -616,4 +619,206 @@ test('服务端：补排只给新作业个性化，沿用原快照与 usePersona
   assert.equal(estimates[0].estimateSource, 'personalized')
   assert.equal(after.estimates.find(item => item.assignmentId === 'a-new').estimateMin, 140)
   assert.equal(repository.get(draft.id).input.usePersonalized, true)
+})
+
+test('personalizeEstimate：说明区分原始中位比 3.00 与上限系数 1.75，不把上限写成中位比', () => {
+  const history = Array.from({ length: 3 }, (_, index) => ({
+    assignmentId: `capped-a-${index}`, taskId: `capped-t-${index}`, course: COURSE,
+    baseEstimateMin: 100, actualMinutes: 300, completedAt: `2030-01-0${index + 1}T11:00:00.000Z`,
+  }))
+  const capped = personalizeEstimate(100, COURSE, history, { asOf: AS_OF })
+  assert.equal(capped.medianRatio, 3)
+  assert.equal(capped.factor, 1.75)
+  assert.equal(capped.estimateMin, 175)
+  assert.equal(
+    capped.estimateBasis,
+    '交互设计 · 近 3 次用时中位比 3.00，按上限采用 1.75，100 分钟调整为 175 分钟',
+  )
+
+  const lowHistory = history.map(row => ({ ...row, actualMinutes: 10 }))
+  const floored = personalizeEstimate(100, COURSE, lowHistory, { asOf: AS_OF })
+  assert.equal(floored.medianRatio, 0.1)
+  assert.equal(floored.factor, 0.75)
+  assert.equal(floored.estimateMin, 75)
+  assert.equal(
+    floored.estimateBasis,
+    '交互设计 · 近 3 次用时中位比 0.10，按下限采用 0.75，100 分钟调整为 75 分钟',
+  )
+})
+
+test('personalizeEstimate：缺失/非法/晚于统计时点的完成时间先剔除，再去重、取最近 10 条并判断满 3 条', () => {
+  const valid = sampleHistory()
+  const dirty = [
+    ...valid,
+    {
+      assignmentId: 'missing-time', taskId: 'missing-time-task', course: COURSE,
+      baseEstimateMin: 100, actualMinutes: 900,
+    },
+    {
+      assignmentId: 'invalid-time', taskId: 'invalid-time-task', course: COURSE,
+      baseEstimateMin: 100, actualMinutes: 900, completedAt: 'not-a-date',
+    },
+    {
+      assignmentId: 'future-time', taskId: 'future-time-task', course: COURSE,
+      baseEstimateMin: 100, actualMinutes: 900, completedAt: '2030-02-02T00:00:00.000Z',
+    },
+  ]
+  const result = personalizeEstimate(100, COURSE, dirty, { asOf: AS_OF })
+  assert.equal(result.sampleCount, 3)
+  assert.equal(result.factor, 1.4)
+  assert.equal(result.estimateMin, 140)
+
+  // 剔除后只剩 2 条有效样本，必须回退规则，不能拿缺时间/未来时间的记录凑数。
+  const onlyTwoValid = personalizeEstimate(100, COURSE, [
+    valid[0], valid[1], dirty[3], dirty[4], dirty[5],
+  ], { asOf: AS_OF })
+  assert.equal(onlyTwoValid.sampleCount, 2)
+  assert.equal(onlyTwoValid.factor, 1)
+  assert.equal(onlyTwoValid.estimateSource, 'rules')
+  assert.equal(onlyTwoValid.fallbackReason, 'insufficient_samples')
+
+  // 同一任务较新的记录若晚于统计时点，先剔除后仍应保留较早的有效完成样本。
+  const shadowed = [
+    ...valid,
+    { ...valid[0], actualMinutes: 900, completedAt: '2030-02-02T00:00:00.000Z' },
+  ]
+  const deduped = personalizeEstimate(100, COURSE, shadowed, { asOf: AS_OF })
+  assert.equal(deduped.sampleCount, 3)
+  assert.equal(deduped.factor, 1.4)
+  assert.equal(deduped.estimateMin, 140)
+
+  // 先剔除无效记录再取最近 10 条：无效的未来记录不能把有效样本挤出窗口。
+  const tenValid = Array.from({ length: 10 }, (_, index) => ({
+    assignmentId: `window-a-${index}`, taskId: `window-t-${index}`, course: COURSE,
+    baseEstimateMin: 100, actualMinutes: 150,
+    completedAt: `2030-01-${String(10 + index).padStart(2, '0')}T11:00:00.000Z`,
+  }))
+  const futureNoise = Array.from({ length: 5 }, (_, index) => ({
+    assignmentId: `future-a-${index}`, taskId: `future-t-${index}`, course: COURSE,
+    baseEstimateMin: 100, actualMinutes: 900,
+    completedAt: `2030-02-${String(10 + index).padStart(2, '0')}T11:00:00.000Z`,
+  }))
+  const windowed = personalizeEstimate(100, COURSE, [...tenValid, ...futureNoise], { asOf: AS_OF })
+  assert.equal(windowed.sampleCount, 10)
+  assert.equal(windowed.factor, 1.5)
+  assert.equal(windowed.estimateMin, 150)
+})
+
+test('服务端：晚于当前时钟的“完成记录”不会影响本次个性化建议', async () => {
+  const history = [
+    ...sampleHistory(),
+    {
+      assignmentId: 'future', taskId: 'future-task', course: COURSE,
+      baseEstimateMin: 100, actualMinutes: 900, completedAt: '2030-01-08T11:00:00.000Z',
+    },
+  ]
+  const { service } = createService({ history })
+  const draft = await service.generate('alice', {
+    week: WEEK, availability: AVAILABILITY, usePersonalized: true,
+  })
+  assert.equal(draft.estimates[0].estimateMin, 140)
+  assert.equal(draft.estimates[0].factor, 1.4)
+  assert.equal(draft.estimates[0].sampleCount, 3)
+  assert.equal(draft.estimates[0].medianRatio, 1.4)
+})
+
+test('服务端：最新 140→145 时普通重排保留原快照，主动采纳从规则基准重算并保留锁定块', async () => {
+  const history = sampleHistory()
+  const { service, repository } = createService({ history })
+  const draft = await service.generate('alice', {
+    week: WEEK, availability: AVAILABILITY, usePersonalized: true,
+  })
+  assert.equal(draft.estimates[0].estimateMin, 140)
+  const locked = await service.patch('alice', draft.id, {
+    version: draft.version,
+    actions: [{ type: 'lock', itemId: draft.items[0].id }],
+  })
+  assert.equal(locked.version, 2)
+  assert.ok(locked.items.find(item => item.id === draft.items[0].id)?.locked)
+
+  history.push({
+    assignmentId: 'old-assignment-4', taskId: 'old-task-4', course: COURSE,
+    baseEstimateMin: 100, actualMinutes: 160, completedAt: '2030-01-04T11:00:00.000Z',
+  })
+  const latest = await service.estimates('alice', WEEK, { assignments: [newAssignment()] })
+  assert.equal(latest.changed, true)
+  assert.equal(latest.estimates[0].estimateMin, 145)
+  assert.equal(latest.estimates[0].sampleCount, 4)
+
+  // 普通全周重排保持原快照 140。
+  const ordinary = await service.patch('alice', draft.id, { version: 2, replan: true })
+  assert.equal(ordinary.version, 3)
+  assert.equal(ordinary.estimates[0].estimateMin, 140)
+  assert.equal(ordinary.estimates[0].factor, 1.4)
+  assert.equal(ordinary.estimates[0].sampleCount, 3)
+  assert.ok(ordinary.items.some(item => item.locked))
+
+  // 主动采纳：从规则基准 100 重算到 145（不是在 140 上再乘 1.45），并保留锁定块。
+  const adopted = await service.patch('alice', draft.id, {
+    version: ordinary.version, replan: true, adoptEstimates: true,
+  })
+  assert.equal(adopted.version, 4)
+  assert.equal(adopted.estimates[0].estimateMin, 145)
+  assert.equal(adopted.estimates[0].baseEstimateMin, 100)
+  assert.equal(adopted.estimates[0].factor, 1.45)
+  assert.equal(adopted.estimates[0].medianRatio, 1.45)
+  assert.equal(adopted.estimates[0].sampleCount, 4)
+  assert.equal(adopted.estimates[0].estimateSource, 'personalized')
+  assert.ok(adopted.items.some(item => item.locked))
+  assert.equal(adopted.summary.scheduledMinutes, 145)
+  assert.equal(adopted.summary.unscheduledMinutes, 0)
+  const stored = repository.get(draft.id).input.tasks[0]
+  assert.equal(stored.estimateMin, 145)
+  assert.equal(stored.baseEstimateMin, 100)
+  assert.equal(stored.initialMin, 145)
+  assert.equal(stored.demandVersion, 1)
+
+  const after = await service.estimates('alice', WEEK, { assignments: [newAssignment()] })
+  assert.equal(after.changed, false)
+  const active = await service.accept('alice', draft.id, { version: adopted.version })
+  assert.equal(active.status, 'ACTIVE')
+  assert.equal(active.estimates[0].estimateMin, 145)
+})
+
+test('服务端：主动采纳新估时时保留学生确认过的反馈需求（initialMin/remainingMin/demandVersion）', async () => {
+  const history = sampleHistory()
+  const { service, repository } = createService({ history })
+  const draft = await service.generate('alice', {
+    week: WEEK, availability: AVAILABILITY, usePersonalized: true,
+  })
+  // 只有 ACTIVE 计划会通过 recover 写入反馈需求；这里构造同样的草稿快照验证采纳逻辑。
+  const raw = repository.get(draft.id)
+  raw.input.tasks[0] = {
+    ...raw.input.tasks[0], initialMin: 90, remainingMin: 90, demandVersion: 1,
+  }
+  repository.records.set(draft.id, raw)
+
+  history.push({
+    assignmentId: 'old-assignment-4', taskId: 'old-task-4', course: COURSE,
+    baseEstimateMin: 100, actualMinutes: 160, completedAt: '2030-01-04T11:00:00.000Z',
+  })
+  const adopted = await service.patch('alice', draft.id, {
+    version: 1, replan: true, adoptEstimates: true,
+  })
+  assert.equal(adopted.estimates[0].estimateMin, 145)
+  assert.equal(adopted.estimates[0].baseEstimateMin, 100)
+  assert.equal(adopted.estimates[0].remainingMin, 90)
+  assert.equal(adopted.summary.scheduledMinutes, 90)
+  const stored = repository.get(draft.id).input.tasks[0]
+  assert.equal(stored.initialMin, 90)
+  assert.equal(stored.remainingMin, 90)
+  assert.equal(stored.demandVersion, 1)
+  assert.equal(stored.estimateMin, 145)
+  const active = await service.accept('alice', draft.id, { version: adopted.version })
+  assert.equal(active.status, 'ACTIVE')
+})
+
+test('sameWorkload：同时核对跨周扣减前的 initialMin、扣减后的 remainingMin 与 demandVersion', () => {
+  const stored = [{ id: 't1', assignmentId: 'a1', initialMin: 100, remainingMin: 100, demandVersion: 0 }]
+  const latest = same => ({ tasks: [{ ...stored[0], ...same }] })
+  assert.equal(sameWorkload(stored, latest({})), true)
+  // 本周 remainingMin 恰好同为 100，但跨周扣减前的总需求从 100 变成 140，必须判为失效。
+  assert.equal(sameWorkload(stored, latest({ initialMin: 140, remainingMin: 100 })), false)
+  assert.equal(sameWorkload(stored, latest({ initialMin: 140, remainingMin: 60 })), false)
+  assert.equal(sameWorkload(stored, latest({ demandVersion: 1 })), false)
 })

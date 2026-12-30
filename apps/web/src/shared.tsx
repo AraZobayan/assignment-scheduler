@@ -48,10 +48,13 @@ export type Estimate = {
   title: string
   course?: string
   estimateMin: number
-  baseEstimateMin: number
+  // 手工估时没有可信的规则基准，服务端返回 null，不能拿手工分钟数冒充基准。
+  baseEstimateMin: number | null
   remainingMin?: number
   sampleCount: number
   factor: number
+  // 历史原始中位比；factor 是夹紧到 0.75–1.75 后的实际采用系数。
+  medianRatio?: number | null
   risk?: string
   source: string
   basis: string
@@ -62,7 +65,7 @@ export type Estimate = {
 export type EstimateAdvice = Pick<
   Estimate,
   'taskId' | 'assignmentId' | 'title' | 'course' | 'baseEstimateMin' | 'estimateMin'
-  | 'sampleCount' | 'factor' | 'estimateSource' | 'estimateBasis' | 'fallbackReason'
+  | 'sampleCount' | 'factor' | 'medianRatio' | 'estimateSource' | 'estimateBasis' | 'fallbackReason'
 >
 export type EstimatePreview = {
   week: string

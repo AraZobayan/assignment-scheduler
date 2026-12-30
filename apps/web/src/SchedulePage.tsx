@@ -22,6 +22,9 @@ import {
 } from 'lucide-react'
 import { api, type ApiError } from './api'
 import { RecoveryDialog } from './RecoveryDialog'
+import { ProgressDialog } from './ProgressDialog'
+import { scheduleApi, type ProgressItem, type ProgressSummary } from './scheduleApi'
+import { formatMinutes, formatBeijingDateTime, statusText } from './scheduleFormat'
 import {
   CompareButton, Comparison, DecisionPanel, EstimateNote, SupplementDetails,
   changeLabels, coverage, estimateSourceLabel,
@@ -33,6 +36,7 @@ import {
   type Plan,
   type Preview,
   type WeekData,
+  type Estimate,
   type EstimateAdvice,
   type EstimatePreview,
   type Go,
@@ -65,8 +69,10 @@ type Props = {
   profile: Profile
   go: Go
   refresh: () => Promise<void>
+  now?: number
 }
-export default function SchedulePage({ week, setWeek, profile, go, refresh }: Props) {
+export default function SchedulePage({ week, setWeek, profile, go, refresh, now }: Props) {
+  const nowMs = now ?? Date.now()
   const [context, setContext] = useState<WeekData>()
   const plan = context?.schedule
   const [preview, setPreview] = useState<Preview>()
@@ -75,6 +81,10 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const [error, setError] = useState('')
   const [popup, setPopup] = useState<'accept' | 'done' | 'compare' | 'supplement' | 'recover' | 'deadlines' | Assignment | Block>()
   const [recovery, setRecovery] = useState<{ taskId?: string; remainingMinutes?: number }>({})
+  const [progress, setProgress] = useState<ProgressSummary>()
+  const [progressError, setProgressError] = useState('')
+  const [progressFor, setProgressFor] = useState<Block>()
+  const [notice, setNotice] = useState('')
   const [move, setMove] = useState('')
   const [version, setVersion] = useState(0)
   const [showStudy, setStudy] = useState(false)
@@ -101,7 +111,7 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const changes = new Map(plan?.comparison?.changes.map(c => [c.after?.id, c.kind]))
   const items = plan?.items ?? []
   const days = weekNames.map((_, i) => addDay(week, i))
-  const today = day(new Date().toISOString())
+  const today = day(new Date(nowMs).toISOString())
   const allTimes = [
     ...profile.classes,
     ...(showStudy ? profile.study : []),
@@ -120,6 +130,11 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
     setError('')
     setPicked('')
   }
+  const progressReady = !!progress && progress.scheduleId === plan?.id && progress.scheduleVersion === plan?.version
+  const completedTaskIds = progressReady
+    ? progress.tasks.filter(t => t.completed).map(t => t.taskId)
+    : []
+  const incompleteEstimates = (plan?.estimates ?? []).filter(e => !completedTaskIds.includes(e.taskId))
   const changeWeek = (w: string) => {
     setContext(undefined)
     setBusy(true)
@@ -209,15 +224,36 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
         (current.estimateSource ?? current.source) !== latest.estimateSource ||
         current.sampleCount !== latest.sampleCount ||
         Math.abs(current.factor - latest.factor) > 1e-9 ||
+        Math.abs((current.medianRatio ?? current.factor) -
+          (latest.medianRatio ?? latest.factor)) > 1e-9 ||
         (current.fallbackReason ?? null) !== (latest.fallbackReason ?? null)
       return changed ? [{ current, latest }] : []
     })
   })()
 
+  useEffect(() => {
+    let live = true
+    setProgressError('')
+    if (!plan || plan.status !== 'ACTIVE') {
+      setProgress(undefined)
+      return
+    }
+    scheduleApi.progress(plan.id)
+      .then(next => {
+        if (live) setProgress(next)
+      })
+      .catch(e => {
+        if (live) setProgressError(message(e))
+      })
+    return () => {
+      live = false
+    }
+  }, [plan?.id, plan?.status, plan?.version, version])
   function showPlan(schedule: Plan) {
     setContext(previous => previous && { ...previous, schedule, currentGaps: undefined })
   }
   function openRecovery(taskId?: string, remainingMinutes?: number) {
+    setNotice('')
     setRecovery({ taskId, remainingMinutes })
     setPopup('recover')
     setError('')
@@ -277,6 +313,29 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
       setBusy(false)
     }
   }
+  async function adoptLatestEstimates() {
+    if (!plan) return
+    setBusy(true)
+    setError('')
+    try {
+      // 普通重排保留原快照；显式采纳才让服务端从规则基准重算 145，
+      // 并在同一次全周重排中保留锁定块和反馈需求。
+      const next = await api<Plan>('schedules/' + plan.id, 'PATCH', {
+        version: plan.version,
+        replan: true,
+        adoptEstimates: true,
+      })
+      showPlan(next)
+      setVersion(v => v + 1)
+      setPopup('compare')
+      setNotice('已按最新历史建议与原始规则基准重新计算，请核对新预览后再接受。')
+      void refresh()
+    } catch (e) {
+      setError(message(e))
+    } finally {
+      setBusy(false)
+    }
+  }
   const err = error && (
     <p className="error" role="alert">
       {error}{' '}
@@ -293,12 +352,35 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   const advicePreview = estimatePreview?.week === week ? estimatePreview : undefined
   const showEstimateSetup = !plan && context !== undefined &&
     (estimateLoading || !!estimateError || (advicePreview?.estimates.length ?? 0) > 0)
+  const adviceChoicesReady = !!freshAdvice && !freshAdvice.historyUnavailable &&
+    !adviceLoading && !adviceError && latestAdviceChanges.length > 0
+  const changedFromText = [...new Set(latestAdviceChanges.map(({ current }) => current.estimateMin))].join(' / ')
+  const changedToText = [...new Set(latestAdviceChanges.map(({ latest }) => latest.estimateMin))].join(' / ')
   const estimateWhy = (estimate: EstimateAdvice) => {
     if (usePersonalized) return estimate.estimateBasis
     if (estimate.estimateSource === 'personalized') {
-      return `${estimate.course ? estimate.course + ' · ' : ''}近 ${estimate.sampleCount} 次用时中位比 ${estimate.factor.toFixed(2)} · 已关闭，采用规则 ${estimate.baseEstimateMin} 分钟（开启后建议 ${estimate.estimateMin} 分钟）`
+      const medianRatio = estimate.medianRatio ?? estimate.factor
+      return `${estimate.course ? estimate.course + ' · ' : ''}近 ${estimate.sampleCount} 次用时中位比 ${medianRatio.toFixed(2)} · 已关闭，采用规则 ${estimate.baseEstimateMin} 分钟（开启后建议 ${estimate.estimateMin} 分钟）`
     }
     return `${estimate.estimateBasis} · 当前已关闭，按规则值 ${estimate.baseEstimateMin} 分钟`
+  }
+  // 详情在生成前与估时预览共用 GET /api/estimates 的同一份服务端建议；
+  // 生成后（草稿/生效）改读快照 plan.estimates，不再使用过期的实时建议。
+  const adviceEstimatesFor = (assignmentId: string): (Estimate | EstimateAdvice)[] =>
+    plan
+      ? plan.estimates.filter(e => e.assignmentId === assignmentId)
+      : (advicePreview?.estimates ?? []).filter(e => e.assignmentId === assignmentId)
+  const detailDemandMinutes = (assignmentId: string) => {
+    const row = workload.get(assignmentId)
+    if (plan) return row?.minutes
+    const advice = adviceEstimatesFor(assignmentId)
+    if (!advice.length) return row?.minutes
+    const total = advice.reduce(
+      (sum, e) => sum + (usePersonalized ? e.estimateMin : (e.baseEstimateMin ?? e.estimateMin)),
+      0,
+    )
+    // weeklyWorkload 的本周需求 = 估时总需求 - 其他周已生效的预占。
+    return Math.max(0, total - (row?.reservedMinutes ?? 0))
   }
   function detail(a: Assignment) {
     setPopup(a)
@@ -306,6 +388,8 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
   }
   const select = (item: Block) => {
     setMove(local(item.start))
+    setNotice('')
+    setError('')
     setPopup(item)
   }
   return (
@@ -330,10 +414,12 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
                 <Bell />
                 查看提醒
               </button>
-              <button className="primary" disabled={busy || !plan.estimates.length} onClick={() => openRecovery()}>
-                <RotateCw />
-                未完成重排
-              </button>
+              {incompleteEstimates.length > 0 && (
+                <button className="primary" disabled={busy || !progressReady} onClick={() => openRecovery()}>
+                  <RotateCw />
+                  未完成重排
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -440,6 +526,13 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
         </section>
       )}
       {!popup && err}
+      {!popup && notice && <p className="notice success-note" role="status">{notice}</p>}
+      {progressError && (
+        <p className="error" role="alert">
+          学习进度读取失败：{progressError}{' '}
+          <button onClick={() => setVersion(v => v + 1)}>重试</button>
+        </p>
+      )}
       {(changed || stale) && (
         <p className="banner">
           <CircleAlert />
@@ -648,6 +741,32 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
             </div>
             {plan?.comparison && <CompareButton plan={plan} open={() => setPopup('compare')} />}
           </section>
+          {active && plan && (
+            <section className="stack progress-stack">
+              <h2>学习进度</h2>
+              <p className="muted">累计实际按所有已生效排期相加；剩余工时取最近一次反馈。</p>
+              {!progressReady && !progressError && <p className="muted">正在读取学习进度…</p>}
+              {progressReady && progress.tasks.map(t => (
+                <div className="progress-task-row" key={t.assignmentId + '\0' + t.taskId}>
+                  <div>
+                    <b>{t.title.split(' · ')[0]}</b>
+                    <small>
+                      {statusText[t.hasFeedback ? t.status : 'unrecorded']} · 累计实际 {formatMinutes(t.actualMinutes)} ·
+                      剩余 {formatMinutes(t.remainingMinutes)}
+                      {t.recordedAt && ' · 记录于 ' + formatBeijingDateTime(t.recordedAt)}
+                    </small>
+                  </div>
+                  {t.hasFeedback && !t.completed && (
+                    <button className="outline" disabled={busy} onClick={() => openRecovery(t.taskId, t.remainingMinutes)}>
+                      预览重排
+                    </button>
+                  )}
+                  {t.completed && <span className="pill done-pill">已完成</span>}
+                </div>
+              ))}
+              {progressReady && !progress.tasks.length && <p className="muted">本周暂无任务进度。</p>}
+            </section>
+          )}
           {!!missing && (
             <section className="warning">
               <h2>
@@ -723,8 +842,34 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
           )}
         </aside>
       </div>
-      {popup === 'recover' && plan && (
-        <RecoveryDialog plan={plan} assignments={confirmed} initial={recovery} close={close}
+      {progressFor && active && plan && progressReady && (() => {
+        const item = progress.items.find(row => row.id === progressFor.id)
+        if (!item) return null
+        const task = progress.tasks.find(row => row.taskId === item.taskId)
+        return (
+          <ProgressDialog
+            scheduleId={plan.id}
+            item={item as ProgressItem}
+            task={task}
+            progress={progress}
+            onClose={() => setProgressFor(undefined)}
+            onSaved={updated => {
+              setProgress(updated)
+              setNotice('学习进度已保存，后面的时间块也会使用最新累计结果。')
+              setProgressFor(undefined)
+            }}
+            onRefresh={async () => {
+              setVersion(v => v + 1)
+              setProgress(await scheduleApi.progress(plan.id))
+            }}
+          />
+        )
+      })()}
+      {popup === 'recover' && plan && progressReady && (
+        <RecoveryDialog plan={plan} assignments={confirmed} initial={recovery}
+          progressVersion={progress.progressVersion}
+          completedTaskIds={completedTaskIds}
+          close={close}
           reload={() => { close(); setVersion(v => v + 1) }}
           accepted={next => {
             showPlan(next)
@@ -793,7 +938,10 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
                       ))}
                     </ul>
                   ) : <p>最新建议与草稿快照不同，请刷新后重新核对。</p>}
-                  <p className="muted">接受后仍按当前草稿 V{plan.version} 的估时快照排期；这里只提示最新值，不会静默改写草稿。</p>
+                  <p className="muted">
+                    默认保留当前草稿 V{plan.version} 的估时快照，不会静默改写；也可以按最新建议重新预览，
+                    服务端会从原始规则基准重算，并保留锁定块和已确认的反馈需求。
+                  </p>
                 </div>
               )}
               {!adviceLoading && !adviceError && freshAdvice && !freshAdvice.historyUnavailable && !freshAdvice.changed && (
@@ -804,13 +952,32 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
           {err}
           <div className="actions">
             <button onClick={close}>再检查一下</button>
-            <button
-              disabled={busy || (plan?.usePersonalized === true && !adviceError && !freshAdvice)}
-              className="primary"
-              onClick={() => void execute('accept')}
-            >
-              确认接受
-            </button>
+            {adviceChoicesReady ? (
+              <>
+                <button
+                  className="outline"
+                  disabled={busy}
+                  onClick={() => void adoptLatestEstimates()}
+                >
+                  按 {changedToText} 重新预览
+                </button>
+                <button
+                  className="primary"
+                  disabled={busy}
+                  onClick={() => void execute('accept')}
+                >
+                  保留 {changedFromText}
+                </button>
+              </>
+            ) : (
+              <button
+                disabled={busy || (plan?.usePersonalized === true && !adviceError && !freshAdvice)}
+                className="primary"
+                onClick={() => void execute('accept')}
+              >
+                确认接受
+              </button>
+            )}
           </div>
         </Modal>
       )}
@@ -834,11 +1001,48 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
               {popup.course} · {when(popup.start)}–{time(popup.end)} · {duration(popup.minutes)}
             </p>
             {plan && <DecisionPanel plan={plan} block={popup} />}
-            {active && <div className="actions">
-              <button className="primary" disabled={busy} onClick={() => openRecovery(popup.taskId)}>
-                <RotateCw />还没完成，重新安排
-              </button>
-            </div>}
+            {active && (
+              <div className="block-progress">
+                {!progressReady && !progressError && <p className="muted">正在读取学习进度…</p>}
+                {progressReady && (() => {
+                  const progressItem = progress.items.find(item => item.id === popup.id)
+                  const taskDone = completedTaskIds.includes(popup.taskId)
+                  const started = Date.parse(popup.start) <= nowMs
+                  return (
+                    <>
+                      <h3>学习进度</h3>
+                      {progressItem?.feedback ? (
+                        <p className="muted">
+                          本块反馈：{statusText[progressItem.feedback.status]} ·
+                          累计投入 {formatMinutes(progressItem.feedback.actualMinutes)} ·
+                          剩余 {formatMinutes(progressItem.feedback.remainingMinutes)} ·
+                          记录于 {formatBeijingDateTime(progressItem.feedback.recordedAt)}
+                          {progressItem.feedback.effective ? '' : '（该任务已有更新的时间块反馈）'}
+                        </p>
+                      ) : <p className="muted">本块：未反馈。任务剩余工时以上方最近一次反馈为准。</p>}
+                      {notice && <p className="notice success-note" role="status">{notice}</p>}
+                      {!started && <p className="muted">时间块尚未开始，暂时不能记录学习结果。</p>}
+                      {progressItem && started && (
+                        <div className="actions">
+                          <button className="primary" disabled={busy} onClick={() => setProgressFor(popup)}>
+                            <Clock3 />{progressItem.feedback ? '修改进度' : '记录进度'}
+                          </button>
+                        </div>
+                      )}
+                      {taskDone ? (
+                        <p className="notice">这个任务已标记完成，不再提供重排入口；如需纠正，请仍通过本块修改进度。</p>
+                      ) : (
+                        <div className="actions">
+                          <button className="primary" disabled={busy} onClick={() => openRecovery(popup.taskId)}>
+                            <RotateCw />还没完成，重新安排
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
+              </div>
+            )}
             {profile.classes
               .filter((c) => days[c.day] === day(popup.start) && c.end === time(popup.start))
               .map((c) => (
@@ -910,20 +1114,33 @@ export default function SchedulePage({ week, setWeek, profile, go, refresh }: Pr
             </p>
             {workload.has(popup.id) && (
               <p className="muted">
-                其他周已安排 {workload.get(popup.id)?.reservedMinutes} 分钟 · 本周需求 {workload.get(popup.id)?.minutes} 分钟（含已排入）
+                其他周已安排 {workload.get(popup.id)?.reservedMinutes} 分钟 · 本周需求 {detailDemandMinutes(popup.id) ?? 0} 分钟（含已排入）
               </p>
             )}
-            {plan?.estimates
-              .filter((e) => e.assignmentId === popup.id)
-              .map((e) => (
+            {adviceEstimatesFor(popup.id).map((e) => {
+              // 生成前用与估时预览相同的服务端建议；关闭开关时实际采用规则基准。
+              // 生成后直接展示 plan.estimates 的草稿/生效快照。
+              const view = plan || usePersonalized
+                ? e
+                : {
+                    ...e,
+                    estimateMin: e.baseEstimateMin ?? e.estimateMin,
+                    estimateSource: e.estimateSource === 'personalized' ? 'rules' : e.estimateSource,
+                    estimateBasis: estimateWhy(e as EstimateAdvice),
+                    fallbackReason: e.estimateSource === 'personalized' ? 'disabled' : e.fallbackReason,
+                    factor: 1,
+                    medianRatio: null,
+                  }
+              return (
                 <div className="estimateCard" key={e.taskId}>
                   <div className="estimateCardHead">
                     <b>{e.title}</b>
-                    <strong>{e.estimateMin} 分钟</strong>
+                    <strong>{view.estimateMin} 分钟</strong>
                   </div>
-                  <EstimateNote estimate={e} />
+                  <EstimateNote estimate={view} />
                 </div>
-              ))}
+              )
+            })}
             {items
               .filter((b) => b.assignmentId === popup.id)
               .map((b) => (

@@ -1,4 +1,4 @@
-import { planTasksForAssignments } from './planner.js'
+import { planTasksForAssignments, ruleBaselineMinutes } from './planner.js'
 
 export { personalizeEstimate, PERSONALIZED_ESTIMATE_CONFIG } from './estimates.js'
 
@@ -321,12 +321,13 @@ export function normalizeScheduleInput(input = {}, normalizeOptions = {}) {
       raw.estimateBasis == null
         ? '调用方提供估时'
         : String(raw.estimateBasis).trim().slice(0, 500)
-    // baseEstimateMin 永远是规则基准，不随个性化估时、反馈剩余工时或重排改变。
-    // 旧版本快照没有这些字段时，规则/手工任务以当时的 estimateMin 作为基准。
-    const baseEstimateMin =
-      Number.isInteger(raw.baseEstimateMin) && raw.baseEstimateMin > 0
-        ? raw.baseEstimateMin
-        : estimateMin
+    // baseEstimateMin 永远是原始规则基准，不随个性化估时、反馈剩余工时或重排改变。
+    // 只有服务端生成且带可信来源的任务才有基准；手工估时返回 null。
+    const baseEstimateMin = ruleBaselineMinutes({
+      estimateSource,
+      estimateMin,
+      baseEstimateMin: raw.baseEstimateMin,
+    })
     const sampleCount =
       Number.isInteger(raw.sampleCount) && raw.sampleCount >= 0
         ? Math.min(raw.sampleCount, 1000)
@@ -337,6 +338,11 @@ export function normalizeScheduleInput(input = {}, normalizeOptions = {}) {
         : 1
     const fallbackReason =
       raw.fallbackReason == null ? null : String(raw.fallbackReason).trim().slice(0, 60) || null
+    // 中位比是历史原始统计值，factor 是夹紧到上下限后的实际采用系数。
+    const medianRatio =
+      typeof raw.medianRatio === 'number' && Number.isFinite(raw.medianRatio) && raw.medianRatio > 0
+        ? raw.medianRatio
+        : null
     tasks.push({
       id,
       assignmentId: assignment.id,
@@ -348,6 +354,9 @@ export function normalizeScheduleInput(input = {}, normalizeOptions = {}) {
       remainingMin,
       sampleCount,
       factor,
+      medianRatio,
+      // 保留服务端确认过的总需求，后续工作量和重排不能因重新规范化而丢失。
+      initialMin: limit,
       demandVersion,
       risk,
       estimateSource,
